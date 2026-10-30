@@ -328,6 +328,475 @@ static const jsonsl_uchar_t* jsonsl__skip_literal(struct jsonsl_state_st* state,
     return bytes + length - 1;
 }
 
+/*
+ * Check if the fast path may insert a value (or an array or object) in the
+ * current array or object: one is expected, and there is a level for it.
+ */
+static JSONSL_INLINE int jsonsl__fast_can_insert(
+        jsonsl_t jsn,
+        const struct jsonsl_state_st* state,
+        unsigned int levels_max) {
+    return jsn->can_insert &&
+           !(state->type == JSONSL_T_OBJECT && state->nelem % 2 == 0) &&
+           jsn->level < levels_max - 1;
+}
+
+/*
+ * Check if the fast path may insert a string (or a key if is_key is set) in
+ * the current array or object.
+ */
+static JSONSL_INLINE int jsonsl__fast_can_insert_string(
+        jsonsl_t jsn,
+        const struct jsonsl_state_st* state,
+        int is_key,
+        unsigned int levels_max) {
+    if (state->type == JSONSL_T_OBJECT) {
+        if (is_key ? jsn->expecting != '"' : jsn->tok_last != ':') {
+            return 0;
+        }
+    } else if (!jsn->can_insert) {
+        /* A string in an array must be the first value, or follow a comma */
+        return 0;
+    }
+    return jsn->level < levels_max - 1;
+}
+
+/*
+ * Check if the fast path may pop the current array or object at the
+ * closing bracket (or brace) close: no callback may be invoked for it, and
+ * the bracket matches and is allowed here.
+ */
+static JSONSL_INLINE int jsonsl__fast_can_pop(
+        jsonsl_t jsn,
+        const struct jsonsl_state_st* state,
+        jsonsl_uchar_t close) {
+    if (!state->ignore_callback && jsn->max_callback_level > state->level) {
+        return 0;
+    }
+    if (jsn->tok_last == ',' && jsn->options.allow_trailing_comma == 0) {
+        return 0;
+    }
+    if (close == ']') {
+        return state->type == JSONSL_T_LIST;
+    }
+    return state->type == JSONSL_T_OBJECT && state->nelem % 2 == 0;
+}
+
+/*
+ * Push a child of the given type in the fast path, at position pos, as the
+ * main loop would. The caller sets the fields specific to the type.
+ *
+ * @return The state of the child
+ */
+static JSONSL_INLINE struct jsonsl_state_st* jsonsl__fast_push(
+        jsonsl_t jsn,
+        struct jsonsl_state_st* parent,
+        unsigned type,
+        size_t pos) {
+    struct jsonsl_state_st* child;
+    parent->nelem++;
+    child = jsn->stack + (++jsn->level);
+    child->ignore_callback = parent->ignore_callback;
+    child->pos_begin = pos;
+    child->type = type;
+    return child;
+}
+
+/*
+ * Pop the string or scalar ending at position pos in the fast path, as the
+ * main loop would.
+ *
+ * @return The state of the parent
+ */
+static JSONSL_INLINE struct jsonsl_state_st* jsonsl__fast_pop_value(
+        jsonsl_t jsn, struct jsonsl_state_st* child, size_t pos) {
+    struct jsonsl_state_st* parent;
+    child->pos_cur = pos;
+    child->nescapes = 0;
+    parent = jsn->stack + (--jsn->level);
+    parent->pos_cur = pos;
+    return parent;
+}
+
+/*
+ * Find the closing quote of the string which was just pushed, counting the
+ * escape sequences in it as the main loop would.
+ *
+ * @param jsn The parser
+ * @param state The state of the string
+ * @param[in,out] cur_p The position of the first character of the contents
+ *                      of the string, and on return the position of the
+ *                      closing quote, or where the main loop must continue
+ *                      in the string
+ * @param end The end of the buffer
+ * @return 1 if the closing quote was found, 0 if the main loop must continue
+ *         in the string
+ */
+static JSONSL_INLINE int jsonsl__fast_string(jsonsl_t jsn,
+                                             struct jsonsl_state_st* state,
+                                             const jsonsl_uchar_t** cur_p,
+                                             const jsonsl_uchar_t* end) {
+    const jsonsl_uchar_t* cur = *cur_p;
+    int found = 0;
+    for (;;) {
+        if (jsonsl__str_fastparse(&cur, end) == FASTPARSE_EXHAUSTED) {
+            cur = end;
+            break;
+        }
+        if (*cur == '"') {
+            found = 1;
+            break;
+        }
+        if (*cur != '\\' || cur + 1 == end || !is_allowed_escape(cur[1])) {
+            break;
+        }
+        if (cur[1] == 'u') {
+            /* The main loop handles a \u escape which isn't followed by
+             * four hex digits in the buffer (and reports the error) */
+            if (jsn->return_UESCAPE || end - cur < 6 || !is_hex_digit(cur[2]) ||
+                !is_hex_digit(cur[3]) || !is_hex_digit(cur[4]) ||
+                !is_hex_digit(cur[5])) {
+                break;
+            }
+            state->nescapes++;
+            cur += 6;
+            continue;
+        }
+        state->nescapes++;
+        cur += 2;
+    }
+    *cur_p = cur;
+    return found;
+}
+
+/*
+ * Scan the literal (true, false or null) starting at *cur_p.
+ *
+ * @param[in,out] cur_p The position of the first character of the literal,
+ *                      and on return the position of the character
+ *                      following it (if the literal was scanned)
+ * @param end The end of the buffer
+ * @param flags The special flags of the first character
+ * @return 1 if the literal was scanned, 0 if the main loop must handle it
+ *         (it doesn't match, or the following character isn't in the
+ *         buffer)
+ */
+static JSONSL_INLINE int jsonsl__scan_literal(const jsonsl_uchar_t** cur_p,
+                                              const jsonsl_uchar_t* end,
+                                              unsigned flags) {
+    const jsonsl_uchar_t* cur = *cur_p;
+    const char* literal = "null";
+    size_t length = 4;
+    size_t ii;
+    if (flags == JSONSL_SPECIALf_TRUE) {
+        literal = "true";
+    } else if (flags == JSONSL_SPECIALf_FALSE) {
+        literal = "false";
+        length = 5;
+    }
+    if ((size_t)(end - cur) <= length) {
+        return 0;
+    }
+    for (ii = 1; ii < length; ii++) {
+        if (cur[ii] != (jsonsl_uchar_t)literal[ii]) {
+            return 0;
+        }
+    }
+    *cur_p = cur + length;
+    return 1;
+}
+
+/*
+ * Scan the number starting at *cur_p with the number state machine of the
+ * main loop, and compute the special flags and value it would have set.
+ *
+ * @param[in,out] cur_p The position of the first character of the number,
+ *                      and on return the position of the character
+ *                      following it (if the number was scanned)
+ * @param end The end of the buffer
+ * @param[in,out] flags_p The special flags of the first character, and on
+ *                        return the special flags of the number
+ * @param[out] value_p The value of the number (if it is an integer)
+ * @return 1 if the number was scanned, 0 if the main loop must handle it
+ *         (an unusual form, an error, or the following character isn't in
+ *         the buffer)
+ */
+static JSONSL_INLINE int jsonsl__scan_number(const jsonsl_uchar_t** cur_p,
+                                             const jsonsl_uchar_t* end,
+                                             unsigned* flags_p,
+                                             uint64_t* value_p) {
+    const jsonsl_uchar_t* cur = *cur_p;
+    unsigned flags = *flags_p;
+    unsigned num_last = flags == JSONSL_SPECIALf_UNSIGNED ? '1' : '-';
+    uint64_t value = 0;
+    if (flags == JSONSL_SPECIALf_UNSIGNED) {
+        value = *cur - '0';
+    }
+    for (cur++;; cur++) {
+        unsigned digit;
+        if (cur == end) {
+            return 0;
+        }
+        digit = (unsigned)*cur - '0';
+        if (flags == JSONSL_SPECIALf_UNSIGNED ||
+            flags == JSONSL_SPECIALf_SIGNED) {
+            if (digit < 10) {
+                value = (value * 10) + digit;
+                continue;
+            }
+        } else if (flags == JSONSL_SPECIALf_DASH) {
+            if (digit >= 10) {
+                return 0;
+            }
+            if (digit == 0) {
+                flags = JSONSL_SPECIALf_ZERO | JSONSL_SPECIALf_SIGNED;
+            } else {
+                flags = JSONSL_SPECIALf_SIGNED;
+                value = digit;
+            }
+            continue;
+        } else if ((flags & ~JSONSL_SPECIALf_SIGNED) == JSONSL_SPECIALf_ZERO) {
+            /* A leading zero, which may follow a minus sign */
+            if (digit < 10) {
+                return 0;
+            }
+            flags = (flags & JSONSL_SPECIALf_SIGNED) ? JSONSL_SPECIALf_SIGNED
+                                                     : JSONSL_SPECIALf_UNSIGNED;
+        } else if (!(flags & JSONSL_SPECIALf_NUMERIC)) {
+            return 0;
+        }
+        if (digit < 10) {
+            num_last = '1';
+        } else if (*cur == '.') {
+            if (flags & (JSONSL_SPECIALf_FLOAT | JSONSL_SPECIALf_EXPONENT)) {
+                return 0;
+            }
+            flags |= JSONSL_SPECIALf_FLOAT;
+            num_last = '.';
+        } else if (*cur == 'e' || *cur == 'E') {
+            if ((flags & JSONSL_SPECIALf_EXPONENT) || num_last == '.') {
+                return 0;
+            }
+            flags |= JSONSL_SPECIALf_EXPONENT;
+            num_last = 'e';
+        } else if (*cur == '-' || *cur == '+') {
+            if (num_last != 'e') {
+                return 0;
+            }
+            num_last = '-';
+        } else {
+            break;
+        }
+    }
+    /* The check at the end of a number. The loop can't end with a dash
+     * (which must be followed by a digit) or a leading zero (whose flag is
+     * cleared at the following character, like in the main loop, so -0 is
+     * signed), so only a fraction or exponent can be incomplete: 1. and
+     * 1e+ are left to the main loop to report. */
+    if (flags != JSONSL_SPECIALf_UNSIGNED && flags != JSONSL_SPECIALf_SIGNED &&
+        num_last != '1') {
+        return 0;
+    }
+    *cur_p = cur;
+    *flags_p = flags;
+    *value_p = value;
+    return 1;
+}
+
+/*
+ * Fast path of jsonsl_feed() for the tokens in an array or object, used
+ * while no callbacks can be invoked for them (they are deeper than
+ * max_callback_level, or ignore_callback is set). It handles a whole token
+ * (string, key, number, literal, bracket, comma, colon) per step rather than
+ * a character per iteration of the main loop, and leaves the parser in
+ * exactly the state the main loop would have left it in.
+ *
+ * Anything else (errors, escape sequences it doesn't handle, numbers in an
+ * unusual form, tokens which don't end in the buffer, or tokens for which
+ * a callback may be invoked) is left to the main loop: the fast path
+ * returns the position of the character the main loop must continue with,
+ * with the parser in the state the main loop would have had at that
+ * position.
+ *
+ * @param jsn The parser
+ * @param[in,out] state_p The current state (an array or object)
+ * @param cur The current position
+ * @param end The end of the buffer
+ * @param bytes The beginning of the buffer
+ * @param pos_bytes The position of the beginning of the buffer
+ * @return The position of the character the main loop must process next
+ *         (end if the whole buffer was processed)
+ */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static const jsonsl_uchar_t* jsonsl__feed_tokens(jsonsl_t jsn,
+                                                 const jsonsl_uchar_t* cur,
+                                                 const jsonsl_uchar_t* end,
+                                                 const jsonsl_uchar_t* bytes,
+                                                 size_t pos_bytes) {
+#define FAST_POS(ptr) (pos_bytes + (size_t)((ptr) - bytes))
+    /* Space, <TAB>, <LF> and <CR> (see Allowed_Whitespace) */
+    const uint64_t whitespace =
+            (1ULL << ' ') | (1ULL << '\t') | (1ULL << '\n') | (1ULL << '\r');
+#define FAST_IS_WS(ch) ((ch) <= ' ' && ((whitespace >> (ch)) & 1))
+    /* The characters which may follow a number or literal handled here,
+     * which the main loop handles the same way whether or not they follow
+     * a number or literal */
+#define FAST_IS_VALUE_END(ch) \
+    (FAST_IS_WS(ch) || (ch) == ',' || (ch) == ']' || (ch) == '}')
+    struct jsonsl_state_st* state = jsn->stack + jsn->level;
+    const unsigned int levels_max = jsn->levels_max;
+
+    while (cur != end) {
+        const jsonsl_uchar_t ch = *cur;
+        if (state->type != JSONSL_T_OBJECT && state->type != JSONSL_T_LIST) {
+            break;
+        }
+        /* No callbacks may be invoked for the children */
+        if (!state->ignore_callback &&
+            jsn->max_callback_level > state->level + 1) {
+            break;
+        }
+        if (FAST_IS_WS(ch)) {
+            do {
+                cur++;
+            } while (cur != end && FAST_IS_WS(*cur));
+            continue;
+        }
+        switch (ch) {
+        case ',':
+            if (jsn->expecting != ',') {
+                goto GT_BAIL;
+            }
+            if (state->type != JSONSL_T_OBJECT) {
+                jsn->can_insert = 1;
+            }
+            jsn->tok_last = ',';
+            jsn->expecting = '"';
+            break;
+
+        case ':':
+            if (jsn->expecting != ':') {
+                goto GT_BAIL;
+            }
+            jsn->tok_last = ':';
+            jsn->can_insert = 1;
+            jsn->expecting = '"';
+            break;
+
+        case '{':
+        case '[':
+            if (!jsonsl__fast_can_insert(jsn, state, levels_max)) {
+                goto GT_BAIL;
+            }
+            state = jsonsl__fast_push(jsn, state, ch, FAST_POS(cur));
+            state->nelem = 0;
+            jsn->can_insert = 1;
+            if (ch == '{') {
+                jsn->expecting = '"';
+            }
+            jsn->tok_last = 0;
+            break;
+
+        case '}':
+        case ']':
+            if (!jsonsl__fast_can_pop(jsn, state, ch)) {
+                goto GT_BAIL;
+            }
+            jsn->can_insert = 0;
+            jsn->level--;
+            jsn->expecting = ',';
+            jsn->tok_last = 0;
+            state = jsn->stack + jsn->level;
+            state->pos_cur = FAST_POS(cur);
+            break;
+
+        case '"': {
+            const int is_key =
+                    state->type == JSONSL_T_OBJECT && state->nelem % 2 == 0;
+            if (!jsonsl__fast_can_insert_string(
+                        jsn, state, is_key, levels_max)) {
+                goto GT_BAIL;
+            }
+            jsn->can_insert = 0;
+            jsn->expecting = is_key ? ':' : ',';
+            jsn->tok_last = 0;
+            state = jsonsl__fast_push(jsn,
+                                      state,
+                                      is_key ? JSONSL_T_HKEY : JSONSL_T_STRING,
+                                      FAST_POS(cur));
+            cur++;
+            /* From here on the main loop may continue at any character in
+             * the string */
+            if (!jsonsl__fast_string(jsn, state, &cur, end)) {
+                goto GT_BAIL;
+            }
+            state = jsonsl__fast_pop_value(jsn, state, FAST_POS(cur));
+            break;
+        }
+
+        case '-':
+        case '0':
+        case '1':
+        case '2':
+        case '3':
+        case '4':
+        case '5':
+        case '6':
+        case '7':
+        case '8':
+        case '9':
+        case 't':
+        case 'f':
+        case 'n': {
+            /* Find the end of the value (and the flags and value the main
+             * loop would have set) before pushing it */
+            unsigned flags = extract_special(ch);
+            uint64_t value = 0;
+            const jsonsl_uchar_t* value_end = cur;
+            int scanned;
+            if (!jsonsl__fast_can_insert(jsn, state, levels_max)) {
+                goto GT_BAIL;
+            }
+            if (flags & (JSONSL_SPECIALf_TRUE | JSONSL_SPECIALf_FALSE |
+                         JSONSL_SPECIALf_NULL)) {
+                scanned = jsonsl__scan_literal(&value_end, end, flags);
+                value = flags == JSONSL_SPECIALf_TRUE ? 1 : 0;
+            } else {
+                scanned = jsonsl__scan_number(&value_end, end, &flags, &value);
+            }
+            if (!scanned || !FAST_IS_VALUE_END(*value_end)) {
+                goto GT_BAIL;
+            }
+            state = jsonsl__fast_push(
+                    jsn, state, JSONSL_T_SPECIAL, FAST_POS(cur));
+            state->special_flags = flags;
+            state->nelem = value;
+            state = jsonsl__fast_pop_value(jsn, state, FAST_POS(value_end));
+            /* As SPECIAL_POP: a comma must follow the value */
+            jsn->tok_last = 0;
+            jsn->expecting = ',';
+            jsn->can_insert = 0;
+            /* The character following the value is processed next */
+            cur = value_end;
+            continue;
+        }
+
+        default:
+            goto GT_BAIL;
+        }
+        cur++;
+    }
+GT_BAIL:
+    return cur;
+#undef FAST_POS
+#undef FAST_IS_WS
+#undef FAST_IS_VALUE_END
+}
+
 JSONSL_API
 void
 jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
@@ -440,6 +909,23 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
 
 #define CONTINUE_NEXT_CHAR() continue
 
+/* Check if the tokens of the current array or object can be handled by the
+ * fast path (no callbacks may be invoked for them) */
+#define CAN_FAST_TOKENS                                                  \
+    ((state->type == JSONSL_T_OBJECT || state->type == JSONSL_T_LIST) && \
+     (state->ignore_callback ||                                          \
+      jsn->max_callback_level <= state->level + 1) &&                    \
+     !jsn->options.disable_token_fast_path)
+
+/* Continue with the fast path after the current character if possible.
+ * It is invoked from a single place outside the main loop, as calling it
+ * from every token boundary made the main loop slower. */
+#define FAST_TOKENS()        \
+    if (CAN_FAST_TOKENS) {   \
+        c++;                 \
+        goto GT_FAST_TOKENS; \
+    }
+
     const jsonsl_uchar_t *c = (jsonsl_uchar_t*)bytes;
     const jsonsl_uchar_t* const end = c + nbytes;
     const size_t pos_begin_feed = jsn->pos;
@@ -447,6 +933,12 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
     struct jsonsl_state_st *state = jsn->stack + jsn->level;
     jsn->base = bytes;
 
+GT_FAST_TOKENS:
+    if (c != end && CAN_FAST_TOKENS) {
+        c = jsonsl__feed_tokens(
+                jsn, c, end, (const jsonsl_uchar_t*)bytes, pos_begin_feed);
+        state = jsn->stack + jsn->level;
+    }
     for (; c != end; c++) {
         unsigned state_type;
         INCR_METRIC(TOTAL);
@@ -782,6 +1274,7 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
 
             jsn->tok_last = ',';
             jsn->expecting = '"';
+            FAST_TOKENS();
             CONTINUE_NEXT_CHAR();
 
             /* new list or object */
@@ -840,6 +1333,7 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
                 }
             }
             jsn->tok_last = 0;
+            FAST_TOKENS();
             CONTINUE_NEXT_CHAR();
 
             /* closing of list or object */
@@ -927,6 +1421,8 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
 /* clang-format on */
 #undef CUR_POS
 #undef SYNC_POS
+#undef CAN_FAST_TOKENS
+#undef FAST_TOKENS
 
 JSONSL_API
 const char* jsonsl_strerror(jsonsl_error_t err)

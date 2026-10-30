@@ -531,6 +531,14 @@ struct jsonsl_st {
 
     struct {
         int allow_trailing_comma;
+        /**
+         * Don't use the fast path of jsonsl_feed() for the tokens of
+         * arrays and objects no callbacks are invoked for (only the main
+         * loop, which handles one character at a time). The result is the
+         * same either way; it is meant for testing the fast path against
+         * the main loop.
+         */
+        int disable_token_fast_path;
     } options;
 
     /** Put anything here */
