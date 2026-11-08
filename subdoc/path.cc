@@ -239,7 +239,7 @@ Path::parse_string(const char *path, size_t len, size_t *n_consumed)
             in_json_escape = false;
         } else if (cur_c == '\\') {
             in_json_escape = true;
-        } else if (cur_c == '"' || cur_c < 0x1F) {
+        } else if (cur_c == '"' || cur_c <= 0x1F) {
             // Needs escape!
             return JSONSL_ERROR_JPR_BADPATH;
         }
@@ -265,9 +265,8 @@ Path::parse_string(const char *path, size_t len, size_t *n_consumed)
                 *n_consumed += 1;
             }
 
-            if (in_json_escape) {
-                return JSONSL_ERROR_JPR_BADPATH;
-            }
+            // An escape can't end here: '.' and '[' aren't valid escapes,
+            // and were rejected above
             return add_str_component(path, ii, n_backticks);
         }
     }

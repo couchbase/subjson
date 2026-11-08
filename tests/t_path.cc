@@ -318,13 +318,38 @@ TEST_F(PathTests, testEdgeCasesAndErrors) {
     path.clear();
     EXPECT_NE(0, path.parse("`a\\`"));
 
-    // Control characters (< 0x1f) are rejected
+    // All JSON control characters (0x00..0x1F) are rejected when unescaped,
+    // wherever they are in the path (including in quoted components)
+    for (int ctrl = 0; ctrl <= 0x1F; ++ctrl) {
+        const std::string ch(1, static_cast<char>(ctrl));
+        for (const std::string& ctrlPath : {"a" + ch + "b",
+                                            ch + "ab",
+                                            "ab" + ch,
+                                            "`a" + ch + "b`",
+                                            "x.a" + ch + "b",
+                                            "x.`a" + ch + "b`",
+                                            "x[0].a" + ch + "b",
+                                            "x.ab" + ch}) {
+            path.clear();
+            EXPECT_NE(0, path.parse(ctrlPath))
+                    << "ctrl=0x" << std::hex << ctrl << " path=" << ctrlPath;
+        }
+    }
+    // A backslash can't escape a path token
+    for (const std::string escapedToken : {R"(a\.b)", R"(a\[0])", R"(a\])"}) {
+        path.clear();
+        EXPECT_NE(0, path.parse(escapedToken)) << escapedToken;
+    }
+
+    // 0x20 (space) is accepted, as part of the key
     path.clear();
-    EXPECT_NE(0,
-              path.parse(std::string("a\x01"
-                                     "b")));
+    ASSERT_EQ(0, path.parse("a b"));
+    ASSERT_EQ(2UL, path.size());
+    EXPECT_EQ("a b", getComponentString(path, 1));
     path.clear();
-    EXPECT_NE(0, path.parse(std::string("a\nb")));
+    ASSERT_EQ(0, path.parse("x.`a b`"));
+    ASSERT_EQ(3UL, path.size());
+    EXPECT_EQ("a b", getComponentString(path, 2));
 
     // Stray closing bracket, unclosed bracket, empty bracket, invalid index
     path.clear();
