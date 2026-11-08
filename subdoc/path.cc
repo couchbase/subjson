@@ -82,11 +82,54 @@ Path::add_num_component(const char *component, size_t len)
     return add_array_index(static_cast<long>(numval));
 }
 
+/**
+ * Check if the component is quoted as a whole: enclosed in backticks, with
+ * every backtick inside them escaped (doubled).
+ *
+ * The path syntax (see "Path" in kv_engine/docs/SubDocument.md) escapes
+ * path meta-characters (. [ ]) by enclosing them in backticks, and a
+ * literal backtick is written as two backticks.
+ *
+ * For a quoted component the enclosing backticks are removed and the
+ * escaped ones unescaped. Other components are left to convert_escaped(),
+ * where an escaped (doubled) backtick is a literal backtick and a single
+ * one is removed. Examples (component -> is_quoted -> resulting key):
+ *
+ *     `users`               true   users
+ *     `dot.ted`             true   dot.ted
+ *     `back``tick``field`   true   back`tick`field
+ *     ````                  true   `   (the only way to write that key)
+ *     ```a`                 true   `a
+ *     ``                    true   (empty, rejected with BADPATH)
+ *     ``foo``               false  `foo`  (escaped backticks at both ends)
+ *     `a`b                  false  ab     (quoted part joined to b)
+ *
+ * A component which isn't quoted contains a character other than a
+ * backtick (as it has an even number of backticks), which
+ * convert_escaped() keeps, so it can't become empty.
+ */
+static bool is_quoted(const char* component, size_t len) {
+    if (len < 2 || component[0] != '`' || component[len - 1] != '`') {
+        return false;
+    }
+    size_t run = 0;
+    for (size_t ii = 1; ii < len - 1; ++ii) {
+        if (component[ii] == '`') {
+            ++run;
+        } else if (run % 2 != 0) {
+            return false;
+        } else {
+            run = 0;
+        }
+    }
+    return run % 2 == 0;
+}
+
 int
 Path::add_str_component(const char *component, size_t len, int n_backtick)
 {
     /* Allocate first component: */
-    if (len > 1 && component[0] == '`' && component[len-1] == '`') {
+    if (is_quoted(component, len)) {
         component++;
         n_backtick -= 2;
         len -= 2;

@@ -1301,6 +1301,19 @@ TEST_F(OpTests, testEscapedJson) {
     ASSERT_EQ(Error::PATH_EINVAL, runOp(Command::GET, R"("missing.quote)"));
 }
 
+// A key which is a single backtick can be found and written
+TEST_F(OpTests, testBacktickKey) {
+    std::string doc = R"({"`":1})";
+    op.set_doc(doc);
+    ASSERT_ERROK(runOp(Command::GET, "````"));
+    EXPECT_EQ("1", returnedMatch());
+
+    doc = "{}";
+    op.set_doc(doc);
+    ASSERT_ERROK(runOp(Command::DICT_UPSERT, "````", "1"));
+    EXPECT_EQ(R"({"`":1})", getNewDoc());
+}
+
 TEST_F(OpTests, testUpsertArrayIndex) {
     // This test verifies some corner cases where there is a missing
     // array index which would normally be treated like a dictionary.

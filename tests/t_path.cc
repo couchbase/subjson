@@ -101,6 +101,54 @@ TEST_F(PathTests, testEscapes) {
     pth = "trailing``";
     ASSERT_EQ(0, ss.parse(pth));
     ASSERT_EQ("trailing`", getComponentString(ss, 1));
+
+    // Escaped backticks at both the start and end of a component
+    ss.clear();
+    pth = "``foo``";
+    ASSERT_EQ(0, ss.parse(pth));
+    ASSERT_EQ("`foo`", getComponentString(ss, 1));
+
+    ss.clear();
+    pth = "```foo.bar```";
+    ASSERT_EQ(0, ss.parse(pth));
+    ASSERT_EQ("`foo.bar`", getComponentString(ss, 1));
+
+    ss.clear();
+    pth = "``a`.`b``";
+    ASSERT_EQ(0, ss.parse(pth));
+    ASSERT_EQ("`a.b`", getComponentString(ss, 1));
+}
+
+// A component enclosed in backticks is quoted as a whole when every
+// backtick inside is escaped (doubled); a key consisting of backticks only
+// is written that way
+TEST_F(PathTests, testQuotedBackticks) {
+    Path ss;
+    ASSERT_EQ(0, ss.parse("````"));
+    ASSERT_EQ(2UL, ss.size());
+    EXPECT_EQ("`", getComponentString(ss, 1));
+    ASSERT_EQ(0, ss.parse("``````"));
+    EXPECT_EQ("``", getComponentString(ss, 1));
+    ASSERT_EQ(0, ss.parse("a.````.b"));
+    ASSERT_EQ(4UL, ss.size());
+    EXPECT_EQ("`", getComponentString(ss, 2));
+    ASSERT_EQ(0, ss.parse("```a```"));
+    EXPECT_EQ("`a`", getComponentString(ss, 1));
+    ASSERT_EQ(0, ss.parse("`a````b`"));
+    EXPECT_EQ("a``b", getComponentString(ss, 1));
+
+    // Not quoted as a whole: escaped backticks are literal backticks, and
+    // single ones (quotes) are removed
+    ASSERT_EQ(0, ss.parse("x````"));
+    EXPECT_EQ("x``", getComponentString(ss, 1));
+    ASSERT_EQ(0, ss.parse("```a`"));
+    EXPECT_EQ("`a", getComponentString(ss, 1));
+    ASSERT_EQ(0, ss.parse("`a`b"));
+    EXPECT_EQ("ab", getComponentString(ss, 1));
+
+    // An empty quoted component
+    EXPECT_NE(0, ss.parse("``"));
+    EXPECT_NE(0, ss.parse("a.``"));
 }
 
 TEST_F(PathTests, testNegativePath) {
