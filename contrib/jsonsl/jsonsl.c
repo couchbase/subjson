@@ -1336,6 +1336,13 @@ jsonsl_jpr_t jsonsl_jpr_match_state(jsonsl_t jsn,
         return NULL;
     }
 
+    /* stack[0] isn't a real state (the root is level 1) and has no
+     * parent, so there is no parent jmptable to look at */
+    if (state->level == 0) {
+        *out = JSONSL_MATCH_NOMATCH;
+        return NULL;
+    }
+
     pjmptable = jsn->jpr_root + (jsn->jpr_count * (state->level-1));
     jmptable = pjmptable + jsn->jpr_count;
 
@@ -1349,12 +1356,12 @@ jsonsl_jpr_t jsonsl_jpr_match_state(jsonsl_t jsn,
     parent_state = jsn->stack + state->level - 1;
 
     if (parent_state->type == JSONSL_T_LIST) {
-        nkey = (size_t) parent_state->nelem;
+        /* The parent has already counted this child, so nelem is index + 1 */
+        nkey = (size_t) parent_state->nelem - 1;
     }
 
-    *jmptable = 0;
     ourjmpidx = 0;
-    memset(jmptable, 0, sizeof(int) * jsn->jpr_count);
+    memset(jmptable, 0, sizeof(*jmptable) * jsn->jpr_count);
 
     for (ii = 0; ii <  jsn->jpr_count; ii++) {
         jmp_cur = pjmptable[ii];
@@ -1369,14 +1376,16 @@ jsonsl_jpr_t jsonsl_jpr_match_state(jsonsl_t jsn,
                 *jmptable = 0;
                 return ret;
             } else if (*out == JSONSL_MATCH_POSSIBLE) {
-                jmptable[ourjmpidx] = ii+1;
+                jmptable[ourjmpidx] = jmp_cur;
                 ourjmpidx++;
             }
         } else {
             break;
         }
     }
-    if (!*jmptable) {
+    if (*jmptable) {
+        *out = JSONSL_MATCH_POSSIBLE;
+    } else {
         *out = JSONSL_MATCH_NOMATCH;
     }
     return NULL;

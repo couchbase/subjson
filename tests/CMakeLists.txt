@@ -1,4 +1,7 @@
-cb_add_test_executable(subjson-test t_array_scan.cc t_invariants.cc t_match.cc t_ops.cc t_path.cc t_uescape.cc t_validate.cc)
+cb_add_test_executable(subjson-test t_array_scan.cc t_invariants.cc t_jsonsl_util.cc t_match.cc t_ops.cc t_path.cc t_uescape.cc t_validate.cc)
+# Includes the jsonsl source (which is also included by subjson's headers)
+set_source_files_properties(t_jsonsl_util.cc
+                            PROPERTIES SKIP_UNITY_BUILD_INCLUSION 1)
 target_link_libraries(subjson-test subjson JSON_checker GTest::gtest GTest::gtest_main)
 cb_enable_unity_build(subjson-test)
 add_sanitizers(subjson-test)
