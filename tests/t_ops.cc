@@ -2900,6 +2900,11 @@ TEST_F(OpTests, testErrorDescriptionsAndMiscApis) {
     ASSERT_EQ(Error::SUCCESS, op.op_exec("k"));
     EXPECT_EQ("{\"k\":2}", getNewDoc());
 
+    // A null NUL-terminated path is rejected rather than passed to strlen()
+    const char* nullPath = nullptr;
+    EXPECT_EQ(Error::PATH_EINVAL, op.op_exec(nullPath));
+    EXPECT_EQ(Error::PATH_EINVAL, op.op_exec(nullptr));
+
     Util::dump_newdoc(res);
     EXPECT_NE(nullptr, Util::jsonerr(JSONSL_ERROR_SUCCESS));
 

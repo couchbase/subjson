@@ -9,10 +9,36 @@
  */
 #include "subdoc-tests-common.h"
 #include <limits>
+#include <string>
+#include <string_view>
+#include <utility>
 
 using namespace Subdoc;
 
 class PathTests : public testing::Test {};
+
+/** True if Path::parse() accepts an argument of type T */
+template <typename T>
+concept CanParse =
+        requires(Path& path, T&& arg) { path.parse(std::forward<T>(arg)); };
+
+/** True if Operation::op_exec() accepts an argument of type T */
+template <typename T>
+concept CanExec =
+        requires(Operation& op, T&& arg) { op.op_exec(std::forward<T>(arg)); };
+
+// The parsed path references the caller's buffer, so temporary strings
+// must be rejected while strings which outlive the call are accepted
+static_assert(!CanParse<std::string>);
+static_assert(CanParse<std::string&>);
+static_assert(CanParse<const std::string&>);
+static_assert(CanParse<std::string_view>);
+static_assert(CanParse<const char*>);
+static_assert(!CanExec<std::string>);
+static_assert(CanExec<std::string&>);
+static_assert(CanExec<const std::string&>);
+static_assert(CanExec<std::string_view>);
+static_assert(CanExec<const char*>);
 
 /** Get the component as written in the path (JSON-escaped) */
 static std::string getComponentString(const Path& nj, int ix) {
@@ -484,4 +510,83 @@ TEST_F(PathTests, testLocHelpers) {
     loc.clear();
     EXPECT_TRUE(loc.empty());
     EXPECT_EQ(0U, loc.length);
+}
+
+TEST_F(PathTests, testComponentStringViewsAndReusedParsing) {
+    Path path;
+    const std::string path_str = "items[2].name.`escaped``field`";
+    ASSERT_EQ(0, path.parse(std::string_view(path_str)));
+    ASSERT_EQ(5UL, path.size());
+
+    EXPECT_TRUE(path[0].is_root());
+    EXPECT_FALSE(path[0].is_string());
+    EXPECT_FALSE(path[0].is_numeric());
+
+    EXPECT_TRUE(path[1].is_string());
+    EXPECT_EQ("items", path[1].str());
+
+    EXPECT_TRUE(path[2].is_numeric());
+    EXPECT_EQ(2UL, path[2].idx);
+
+    EXPECT_TRUE(path[3].is_string());
+    EXPECT_EQ("name", path[3].str());
+
+    EXPECT_TRUE(path[4].is_string());
+    EXPECT_EQ("escaped`field", path[4].str());
+
+    // A null NUL-terminated path is rejected rather than passed to strlen()
+    const char* nullPath = nullptr;
+    EXPECT_EQ(JSONSL_ERROR_JPR_BADPATH, path.parse(nullPath));
+
+    // Re-parse directly without calling clear()
+    ASSERT_EQ(0, path.parse("alpha[0]"));
+    ASSERT_EQ(3UL, path.size());
+    EXPECT_EQ("alpha", path[1].str());
+    EXPECT_EQ(0UL, path[2].idx);
+
+    // Large escaped component (>1024 chars) to verify overflow buffer fallback
+    std::string large_escaped = "`" + std::string(1200, 'x') + "``y`";
+    ASSERT_EQ(0, path.parse(large_escaped));
+    ASSERT_EQ(2UL, path.size());
+    std::string expected = std::string(1200, 'x') + "`y";
+    EXPECT_EQ(expected, path[1].str());
+
+    // Escaped components (which are unescaped without stripping the
+    // backticks around them first, as they contain more than two) using the
+    // inline buffer of 1024 bytes, overflowing it, fitting in what is left of
+    // it after an overflow, filling it exactly, and overflowing it again. A
+    // component is stored inline if its escaped length fits, and uses its
+    // unescaped length (3 bytes less) of the buffer.
+    // 1005 escaped bytes, 1002 used
+    const std::string inline1 = "`" + std::string(1000, 'a') + "``1`";
+    // 1002 + 105 > 1024
+    const std::string overflow1 = "`" + std::string(100, 'b') + "``2`";
+    // 1002 + 6 <= 1024, 1005 used
+    const std::string inline2 = "`c``3`";
+    // 1005 + 19 == 1024, 1021 used
+    const std::string fills = "`" + std::string(14, 'd') + "``4`";
+    // 1021 + 6 > 1024
+    const std::string overflow2 = "`e``5`";
+    const std::string components = inline1 + "." + overflow1 + "." + inline2 +
+                                   "." + fills + "." + overflow2;
+    ASSERT_EQ(0, path.parse(components));
+    ASSERT_EQ(6UL, path.size());
+    EXPECT_EQ(std::string(1000, 'a') + "`1", path[1].str());
+    EXPECT_EQ(std::string(100, 'b') + "`2", path[2].str());
+    EXPECT_EQ("c`3", path[3].str());
+    EXPECT_EQ(std::string(14, 'd') + "`4", path[4].str());
+    EXPECT_EQ("e`5", path[5].str());
+
+    // Components with JSON escapes are decoded into the same buffer (and
+    // keep the component as written in the path), also when it overflows
+    const std::string long_key(1100, 'k');
+    const std::string decoded = long_key + R"(\n.a\/b.`x``y`\t)";
+    ASSERT_EQ(0, path.parse(decoded));
+    ASSERT_EQ(4UL, path.size());
+    EXPECT_EQ(long_key + "\n", path[1].str());
+    EXPECT_EQ(long_key + R"(\n)", path[1].escaped_str());
+    EXPECT_EQ("a/b", path[2].str());
+    EXPECT_EQ(R"(a\/b)", path[2].escaped_str());
+    EXPECT_EQ("x`y\t", path[3].str());
+    EXPECT_EQ(R"(x`y\t)", path[3].escaped_str());
 }

@@ -1004,10 +1004,7 @@ bool Operation::is_strictly_valid(int mode) const {
  * @return true if the component is a valid key
  */
 bool Operation::is_valid_key(const Path::Component& component) const {
-    return m_checker->validateChunks(
-            {"\"",
-             std::string_view{component.escaped, component.nescaped},
-             "\""});
+    return m_checker->validateChunks({"\"", component.escaped_str(), "\""});
 }
 
 size_t Operation::get_maxdepth(DepthMode mode) const {

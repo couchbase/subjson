@@ -10,11 +10,13 @@
 
 #pragma once
 
-#include "subdoc-api.h"
 #include "jsonsl_header.h"
+#include "subdoc-api.h"
+#include <array>
+#include <memory>
 #include <string>
-#include <list>
-
+#include <string_view>
+#include <vector>
 
 typedef jsonsl_jpr_component_st PathComponent;
 
@@ -102,25 +104,63 @@ public:
     typedef PathComponentInfo CompInfo;
 
     Path();
-    ~Path();
+    ~Path() = default;
+
+    Path(const Path&) = delete;
+    Path& operator=(const Path&) = delete;
+    Path(Path&&) = delete;
+    Path& operator=(Path&&) = delete;
+
     void clear();
     int parse(const char *, size_t);
-    int parse(const char *s) { return parse(s, strlen(s)); }
-    int parse(const std::string& s) { return parse(s.c_str(), s.size()); }
+    /**
+     * Parse a NUL-terminated path.
+     *
+     * @param path the path, or nullptr (which is rejected)
+     * @return JSONSL_ERROR_JPR_BADPATH if path is nullptr, otherwise the
+     *         result of parse(const char*, size_t)
+     */
+    int parse(const char* path) {
+        if (path == nullptr) {
+            return JSONSL_ERROR_JPR_BADPATH;
+        }
+        return parse(path, strlen(path));
+    }
+    int parse(std::string_view path) {
+        return parse(path.data(), path.size());
+    }
+    /**
+     * Reject temporaries: the components of the parsed path reference the
+     * path's buffer, so a temporary std::string would leave them dangling
+     * once this call returns.
+     */
+    int parse(std::string&&) = delete;
 
-    Component components_s[Limits::PATH_COMPONENTS_ALLOC];
+    std::array<Component, Limits::PATH_COMPONENTS_ALLOC> components_s{};
     jsonsl_error_t add_array_index(long ixnum);
-    bool has_negix; /* True if there is a negative array index in the path */
-private:
-    inline std::string& alloc_string();
-    inline const char * convert_escaped(const char *src, size_t &len);
-    inline const char* unescape_json(const char* src, size_t& len);
-    inline int add_num_component(const char *component, size_t len);
-    inline int add_str_component(const char *component, size_t len, int n_backtick);
-    inline int parse_bracket(const char *path, size_t len, size_t *n_comsumed);
-    inline int parse_string(const char *path, size_t len, size_t *n_consumed);
+    /** True if there is a negative array index in the path */
+    bool has_negix{false};
 
-    std::list<std::string*> m_cached;
-    std::list<std::string*> m_used;
+private:
+    char* alloc_buffer(size_t len);
+    const char* convert_escaped(const char* src, size_t& len);
+    const char* unescape_json(const char* src, size_t& len);
+    int add_num_component(const char* component, size_t len);
+    int add_str_component(const char* component, size_t len, int n_backtick);
+    int parse_bracket(const char* path, size_t len, size_t* n_comsumed);
+    int parse_string(const char* path, size_t len, size_t* n_consumed);
+
+    /**
+     * Buffer holding the unescaped backtick components and the decoded
+     * components (see alloc_buffer()), which avoids any dynamic
+     * allocations for all normal paths.
+     */
+    std::array<char, 1024> m_unescaped_buf;
+    /** Number of bytes of m_unescaped_buf in use */
+    size_t m_unescaped_len{0};
+    /** Unescaped components which don't fit in m_unescaped_buf */
+    std::vector<std::unique_ptr<std::string>> m_overflow;
+    /** Scratch space for decoding a component (reused between parses) */
+    std::string m_decoded;
 };
 } // namespace Subdoc

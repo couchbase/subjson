@@ -16,30 +16,40 @@
 
 using namespace Subdoc;
 
-/** Get an (empty) string which remains valid until the path is cleared */
-std::string& Path::alloc_string() {
-    if (m_cached.empty()) {
-        m_used.push_back(new std::string());
-    } else {
-        m_used.push_back(m_cached.back());
-        m_cached.pop_back();
+/**
+ * Get a buffer of len bytes, which remains valid until the path is cleared.
+ * It is taken from m_unescaped_buf when there is room, which avoids any
+ * dynamic allocations for all normal paths.
+ */
+char* Path::alloc_buffer(size_t len) {
+    if (m_unescaped_len + len <= m_unescaped_buf.size()) {
+        char* dst = m_unescaped_buf.data() + m_unescaped_len;
+        m_unescaped_len += len;
+        return dst;
     }
-    return *m_used.back();
+    m_overflow.emplace_back(std::make_unique<std::string>(len, '\0'));
+    return m_overflow.back()->data();
 }
 
 const char* Path::convert_escaped(const char* src, size_t& len) {
-    std::string& s = alloc_string();
-    s.reserve(len);
-
+    // The result is at most as long as the component
+    char* const dst = alloc_buffer(len);
+    size_t out_len = 0;
     for (size_t ii = 0; ii < len; ii++) {
         if (src[ii] != '`') {
-            s += src[ii];
-        } else if(src[ii] == '`' && ii+1 < len && src[ii+1] == '`') {
-            s += src[ii++];
+            dst[out_len++] = src[ii];
+        } else if (src[ii] == '`' && ii + 1 < len && src[ii + 1] == '`') {
+            dst[out_len++] = src[ii++];
         }
     }
-    len = s.size();
-    return s.c_str();
+    // Give back the unused end of the buffer
+    if (dst + len == m_unescaped_buf.data() + m_unescaped_len) {
+        m_unescaped_len -= len - out_len;
+    } else {
+        m_overflow.back()->resize(out_len);
+    }
+    len = out_len;
+    return dst;
 }
 
 /**
@@ -52,12 +62,14 @@ const char* Path::convert_escaped(const char* src, size_t& len) {
  * @return The decoded component, or nullptr if it can't be decoded
  */
 const char* Path::unescape_json(const char* src, size_t& len) {
-    std::string& decoded = alloc_string();
-    if (!UescapeConverter::convert(src, len, decoded)) {
+    m_decoded.clear();
+    if (!UescapeConverter::convert(src, len, m_decoded)) {
         return nullptr;
     }
-    len = decoded.size();
-    return decoded.c_str();
+    len = m_decoded.size();
+    char* const dst = alloc_buffer(len);
+    std::memcpy(dst, m_decoded.data(), len);
+    return dst;
 }
 
 /**
@@ -343,9 +355,8 @@ Path::parse_string(const char *path, size_t len, size_t *n_consumed)
 int
 Path::parse(const char *path, size_t len)
 {
-    /* Path's buffers cannot change */
-    ncomponents = 0;
-    has_negix = false;
+    /* Reset previous path components and buffer state */
+    clear();
     add(JSONSL_PATH_ROOT);
 
     size_t ii = 0;
@@ -386,34 +397,25 @@ Path::parse(const char *path, size_t len)
     return JSONSL_ERROR_SUCCESS;
 }
 
-Path::Path() : PathComponentInfo(components_s, 0) {
-    has_negix = false;
-    memset(components_s, 0, sizeof components_s);
-}
-
-Path::~Path() {
-    clear();
-    for (auto ii : m_cached) {
-        delete ii;
-    }
+Path::Path() {
+    components = components_s.data();
+    ncomponents = 0;
 }
 
 void
 Path::clear() {
-    unsigned ii;
-    for (ii = 1; ii < size(); ii++) {
+    for (size_t ii = 1; ii < size(); ii++) {
         Component& comp = get_component(ii);
         comp.pstr = nullptr;
         comp.escaped = nullptr;
         comp.nescaped = 0;
         comp.ptype = JSONSL_PATH_NONE;
         comp.is_neg = false;
+        comp.len = 0;
+        comp.idx = 0;
     }
-
-    // Reset all used components back to default state (ready for re-use); and
-    // transfer to head of cached list.
-    for (auto& component : m_used) {
-        component->clear();
-    }
-    m_cached.splice(m_cached.begin(), m_used);
+    ncomponents = 0;
+    has_negix = false;
+    m_unescaped_len = 0;
+    m_overflow.clear();
 }

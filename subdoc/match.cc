@@ -373,7 +373,7 @@ static void skip_to_member(jsonsl_t jsn,
     const auto& component = ctx->jpr->components[st->level];
     const auto result =
             find_object_member({at, static_cast<size_t>(ctx->buffer_end - at)},
-                               {component.pstr, component.len},
+                               component.str(),
                                jsonsl_depth_limit(jsn, st));
     switch (result.status) {
     case ArrayScanResult::Status::Found:
@@ -1224,9 +1224,11 @@ Match::DirectMatch Match::try_direct_match(const char* value,
     // can never be found directly: skip the scans and fall back at once.
     for (size_t idx = 1; idx < pth->size(); ++idx) {
         const auto& comp = (*pth)[idx];
-        if (comp.ptype == JSONSL_PATH_STRING &&
-            std::memchr(comp.pstr, '\\', comp.len) != nullptr) {
-            return DirectMatch::Fallback;
+        if (comp.is_string()) {
+            const auto key = comp.str();
+            if (std::memchr(key.data(), '\\', key.size()) != nullptr) {
+                return DirectMatch::Fallback;
+            }
         }
     }
 
@@ -1249,12 +1251,11 @@ Match::DirectMatch Match::try_direct_match(const char* value,
                 level < jsn->levels_max ? jsn->levels_max - level : 0;
         const std::string_view rem{cur, static_cast<size_t>(buffer_end - cur)};
 
-        if (comp.ptype == JSONSL_PATH_STRING) {
+        if (comp.is_string()) {
             if (*cur != '{') {
                 return DirectMatch::Fallback;
             }
-            const auto res =
-                    find_object_member(rem, {comp.pstr, comp.len}, max_depth);
+            const auto res = find_object_member(rem, comp.str(), max_depth);
             if (res.status == ArrayScanResult::Status::Success) {
                 if (pth->has_negix) {
                     return DirectMatch::Fallback;

@@ -42,7 +42,12 @@ public:
      * Returns the segments of the new document. Note that the underlying
      * buffer (the one used in Operation::set_doc()) as well as this object
      * itself (i.e. the Result object) must both still remain valid for
-     * the returned buffer's contents to be considered valid.
+     * the returned buffer's contents to be considered valid. The segments
+     * may also refer to the value (Operation::set_value()) and to the path
+     * passed to Operation::op_exec(), including the Operation's buffer of
+     * decoded keys for the new key of Command::DICT_ADD and
+     * Command::DICT_UPSERT, so they are only valid until the next call to
+     * Operation::op_exec() or Operation::clear() (see Operation::op_exec()).
      * @return a Buffer object representing the layout of the new document.
      */
     const Buffer<Loc> newdoc() const {
@@ -101,8 +106,46 @@ public:
     Operation();
     void clear();
     ~Operation();
+    /**
+     * Execute the operation on a path, storing the outcome in the result
+     * buffer (set_result_buf()).
+     *
+     * The result may refer to the document (set_doc()), the value
+     * (set_value()), the path and the Operation's buffer of decoded path
+     * keys (for the new key of Command::DICT_ADD and Command::DICT_UPSERT).
+     * Parsing the path of the next call resets that buffer, so the result
+     * must be consumed (or copied) before the next call to op_exec() or
+     * clear(), and while the document, the value and the path are
+     * unchanged.
+     *
+     * @param pth the path
+     * @param npth the length of the path
+     * @return the status of the operation
+     */
     Error op_exec(const char *pth, size_t npth);
-    Error op_exec(const std::string& s) { return op_exec(s.c_str(), s.size()); }
+    /**
+     * Execute the operation on a NUL-terminated path.
+     *
+     * @param path the path, or nullptr (which is rejected)
+     * @return Error::PATH_EINVAL if path is nullptr, otherwise the result
+     *         of the operation
+     */
+    Error op_exec(const char* path) {
+        if (path == nullptr) {
+            return Error::PATH_EINVAL;
+        }
+        return op_exec(path, strlen(path));
+    }
+    Error op_exec(std::string_view path) {
+        return op_exec(path.data(), path.size());
+    }
+    /**
+     * Reject temporaries: the components of the parsed path (and the new
+     * key of DICT_ADD and DICT_UPSERT in the result) reference the path's
+     * buffer, so a temporary std::string would leave them dangling once
+     * this call returns.
+     */
+    Error op_exec(std::string&&) = delete;
 
     void set_value(const char *s, size_t n) { m_userval.assign(s, n); }
     void set_value(const std::string& s) { set_value(s.c_str(), s.size()); }
