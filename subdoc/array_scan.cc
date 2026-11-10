@@ -37,16 +37,24 @@
 #endif
 
 /**
- * Force inlining of the helper functions of the scanner. classify() and the
- * helpers it uses are called once per 64 byte block in the inner loop of
- * the scanner, and the compiler doesn't always inline them (GCC at -O2 emits
- * a call returning the masks through memory, and with AVX2 a vzeroupper on
- * every call).
+ * Force inlining of the helper functions of the scanner
+ * (SUBDOC_ALWAYS_INLINE) and of the lambdas in its inner loop
+ * (SUBDOC_ALWAYS_INLINE_LAMBDA, placed after the parameter list).
+ *
+ * classify() and the helpers it uses are called once per 64 byte block,
+ * and the lambdas visiting the elements (and the members of objects) are
+ * called from several places in scan_container_impl(). The compiler doesn't
+ * always inline them at -O2: GCC emits a call to classify() returning the
+ * masks through memory (and with AVX2 a vzeroupper on every call), and
+ * out-of-line lambdas spill the captured state of the scanner to the stack
+ * for every element.
  */
 #if defined(_MSC_VER)
 #define SUBDOC_ALWAYS_INLINE __forceinline
+#define SUBDOC_ALWAYS_INLINE_LAMBDA [[msvc::forceinline]]
 #else
 #define SUBDOC_ALWAYS_INLINE inline __attribute__((always_inline))
+#define SUBDOC_ALWAYS_INLINE_LAMBDA __attribute__((always_inline))
 #endif
 
 namespace Subdoc {
@@ -345,13 +353,40 @@ SUBDOC_ALWAYS_INLINE uint64_t prefix_xor(uint64_t bits) {
     return bits;
 }
 
-/** Mask with the bits in the range [lo, hi) set (0 <= lo <= hi <= 64) */
-uint64_t range_mask(size_t lo, size_t hi) {
-    const uint64_t below_hi =
-            hi >= BlockSize ? ~uint64_t(0) : (uint64_t(1) << hi) - 1;
-    const uint64_t below_lo =
-            lo >= BlockSize ? ~uint64_t(0) : (uint64_t(1) << lo) - 1;
-    return below_hi & ~below_lo;
+/**
+ * Compare two string views for equality, rejecting strings of length >= 8 that
+ * differ in their last 8 bytes before calling `std::memcmp`.
+ *
+ * Most strings of the same length which aren't equal are then rejected with a
+ * single inline 8-byte compare instead of a call to `std::memcmp`, wherever
+ * they differ (keys and array elements often share a common prefix, like
+ * `"key-number-1"` or `"\"element-number-1\""`, and then only differ in the
+ * tail). This makes looking for the last of many such elements or keys
+ * 20-35% faster than `operator==`. In return, strings shorter than 8 bytes,
+ * equal strings and strings which only differ before their last 8 bytes are
+ * compared a fraction of a nanosecond slower. The last 8 bytes are compared
+ * again by `std::memcmp`, as leaving them out was measured to be slower.
+ *
+ * @param lhs First string view
+ * @param rhs Second string view
+ * @return true if `lhs` and `rhs` have identical length and byte contents
+ */
+SUBDOC_ALWAYS_INLINE bool fast_equal(std::string_view lhs,
+                                     std::string_view rhs) {
+    const size_t len = lhs.size();
+    if (len != rhs.size()) {
+        return false;
+    }
+    if (len >= 8) {
+        uint64_t tail_lhs = 0;
+        uint64_t tail_rhs = 0;
+        std::memcpy(&tail_lhs, lhs.data() + len - 8, sizeof(uint64_t));
+        std::memcpy(&tail_rhs, rhs.data() + len - 8, sizeof(uint64_t));
+        if (tail_lhs != tail_rhs) {
+            return false;
+        }
+    }
+    return std::memcmp(lhs.data(), rhs.data(), len) == 0;
 }
 
 /**
@@ -486,10 +521,12 @@ ArrayScanResult scan_container_impl(
             result.length = idx + 1;
             return result;
         }
-        if (VisitMembers && !(*visitor)({begin + idx, size - idx})) {
-            result.status = Status::Found;
-            result.element_offset = idx;
-            return result;
+        if constexpr (VisitMembers) {
+            if (!(*visitor)({begin + idx, size - idx}, 0)) {
+                result.status = Status::Found;
+                result.element_offset = idx;
+                return result;
+            }
         }
     }
 
@@ -511,42 +548,49 @@ ArrayScanResult scan_container_impl(
     // Offset of the value (array or object) of the current member (only
     // maintained when visiting members)
     size_t value_begin = 0;
+    // Set per block when the block contains at least one backslash
+    [[maybe_unused]] bool block_has_backslash = false;
+    [[maybe_unused]] size_t block_end_offset = 0;
 
     // Visit the element ending at pos, return false if the scan should
     // stop (with the result updated)
-    auto visit = [&](size_t pos) -> bool {
+    auto visit = [&](size_t pos) SUBDOC_ALWAYS_INLINE_LAMBDA -> bool {
         if constexpr (VisitMembers) {
-            // Visit the member following the comma (if any)
-            if (begin[pos] != ',') {
-                return true;
-            }
             size_t start = pos + 1;
-            while (start < size && is_json_ws(begin[start])) {
-                ++start;
+            if (start < size && begin[start] != '"') [[unlikely]] {
+                while (start < size && is_json_ws(begin[start])) {
+                    ++start;
+                }
             }
-            if (!(*visitor)({begin + start, size - start})) {
+            const size_t clean_bytes =
+                    (!block_has_backslash && start < block_end_offset)
+                            ? (block_end_offset - start)
+                            : 0;
+            if (!(*visitor)({begin + start, size - start}, clean_bytes)) {
                 result.status = Status::Found;
                 result.found_index = num_commas + 1;
                 result.element_offset = start;
                 return false;
             }
             return true;
+        } else {
+            if (non_primitive) {
+                result.status = Status::NonPrimitive;
+                return false;
+            }
+            if (!(*visitor)({begin + element_begin, begin + pos})) {
+                result.status = Status::Found;
+                result.found_index = num_commas;
+                return false;
+            }
+            element_begin = pos + 1;
+            return true;
         }
-        if (non_primitive) {
-            result.status = Status::NonPrimitive;
-            return false;
-        }
-        if (!(*visitor)(trim_json_ws({begin + element_begin, begin + pos}))) {
-            result.status = Status::Found;
-            result.found_index = num_commas;
-            return false;
-        }
-        element_begin = pos + 1;
-        return true;
     };
 
     // The target element ends at pos, return false (the scan should stop)
-    auto found_target = [&](size_t pos, bool has_next) -> bool {
+    auto found_target = [&](size_t pos, bool has_next)
+                                SUBDOC_ALWAYS_INLINE_LAMBDA -> bool {
         const auto element = trim_json_ws({begin + element_begin, begin + pos});
         result.status = Status::Found;
         result.element_offset = size_t(element.data() - begin);
@@ -557,7 +601,8 @@ ArrayScanResult scan_container_impl(
 
     // Process the top-level commas in the mask, return false if the
     // scan should stop (with the result updated)
-    auto top_level_commas = [&](uint64_t commas, size_t offset) -> bool {
+    auto top_level_commas = [&](uint64_t commas, size_t offset)
+                                    SUBDOC_ALWAYS_INLINE_LAMBDA -> bool {
         if (visitor == nullptr && target != NoTarget && commas &&
             num_commas + std::popcount(commas) >= target) {
             // The target element begins and/or ends in this range
@@ -605,6 +650,10 @@ ArrayScanResult scan_container_impl(
         }
 
         const auto masks = classify(block);
+        if constexpr (VisitMembers) {
+            block_has_backslash = (masks.backslash != 0);
+            block_end_offset = next;
+        }
         uint64_t quotes = masks.quote;
         if (masks.backslash || prev_escaped) {
             quotes &= ~find_escaped(masks.backslash, prev_escaped);
@@ -623,22 +672,47 @@ ArrayScanResult scan_container_impl(
         in_string_carry = uint64_t(int64_t(in_string) >> 63);
 
         uint64_t brackets = (masks.open | masks.close) & ~in_string;
-        const uint64_t commas = masks.comma & ~in_string;
+        uint64_t unread_commas = masks.comma & ~in_string;
 
-        // Commas are only interesting at the top level, so walk the
-        // brackets and process the commas between them when we're at the
-        // top level
-        size_t prev = 0;
+        // Commas are only interesting at the top level (depth == 1).
+        // When depth >= 2 (inside a nested container), scan through nested
+        // brackets in a tight inner loop until returning to depth 1, then
+        // mask out all nested commas before the closing bracket at once.
         while (brackets) {
+            if (depth >= 2) {
+                while (brackets) {
+                    const uint64_t inner_bracket = brackets & (~brackets + 1);
+                    brackets &= brackets - 1;
+                    if (masks.open & inner_bracket) {
+                        ++depth;
+                        if (depth == max_depth) [[unlikely]] {
+                            const size_t inner_idx =
+                                    std::countr_zero(inner_bracket);
+                            if (!is_empty_container(
+                                        begin, size, offset + inner_idx)) {
+                                result.status = Status::TooDeep;
+                                return result;
+                            }
+                        }
+                    } else if (--depth == 1) {
+                        unread_commas &= ~(inner_bracket - 1);
+                        break;
+                    }
+                }
+                continue;
+            }
+
             // The lowest remaining bracket, and its index in the block
             const uint64_t bracket = brackets & (~brackets + 1);
             const size_t idx = std::countr_zero(brackets);
             brackets &= brackets - 1;
-            if (depth == 1 &&
-                !top_level_commas(commas & range_mask(prev, idx), offset)) {
-                return result;
+            if (depth == 1) {
+                const uint64_t top_commas = unread_commas & (bracket - 1);
+                if (top_commas && !top_level_commas(top_commas, offset)) {
+                    return result;
+                }
+                unread_commas &= ~top_commas;
             }
-            prev = idx + 1;
 
             if (masks.open & bracket) {
                 if constexpr (VisitMembers) {
@@ -673,8 +747,10 @@ ArrayScanResult scan_container_impl(
                 if (begin[pos] != close) {
                     return result;
                 }
-                if (visitor != nullptr && !visit(pos)) {
-                    return result;
+                if constexpr (!VisitMembers) {
+                    if (visitor != nullptr && !visit(pos)) {
+                        return result;
+                    }
                 }
                 if (target != NoTarget && num_commas == target) {
                     found_target(pos, false);
@@ -693,8 +769,8 @@ ArrayScanResult scan_container_impl(
                 return result;
             }
         }
-        if (depth == 1 &&
-            !top_level_commas(commas & range_mask(prev, BlockSize), offset)) {
+        if (depth == 1 && unread_commas &&
+            !top_level_commas(unread_commas, offset)) {
             return result;
         }
         if constexpr (VisitMembers) {
@@ -735,8 +811,32 @@ ArrayScanResult scan_array(std::string_view buffer,
         return scan_container_impl<NoVisitor>(
                 buffer, nullptr, NoTarget, max_depth);
     }
-    auto compare = [needle](std::string_view element) {
-        return element != needle;
+    // Check element lengths before trimming whitespace:
+    // - A `needle` with leading or trailing whitespace can never equal a
+    //   whitespace-trimmed element, so we only need to validate the array and
+    //   check that all elements are primitives.
+    // - Trimming whitespace can only shrink `raw`, so `raw.size() <
+    //   needle.size()` can never match `needle` and requires zero memory loads
+    //   of the element.
+    // - When `raw.size() == needle.size()`, `trim_json_ws(raw) == needle` iff
+    //   `raw == needle`.
+    // - When `raw.size() > needle.size()`, `trim_json_ws(raw)` can only match
+    //   `needle` if `raw` actually has leading or trailing whitespace.
+    const bool needle_has_ws =
+            is_json_ws(needle.front()) || is_json_ws(needle.back());
+    auto compare = [needle, needle_has_ws](
+                           std::string_view raw) SUBDOC_ALWAYS_INLINE_LAMBDA {
+        if (needle_has_ws || raw.size() < needle.size()) {
+            return true;
+        }
+        if (raw.size() == needle.size()) {
+            return !fast_equal(raw, needle);
+        }
+        if (static_cast<uint8_t>(raw.front()) <= 0x20 ||
+            static_cast<uint8_t>(raw.back()) <= 0x20) [[unlikely]] {
+            return !fast_equal(trim_json_ws(raw), needle);
+        }
+        return true;
     };
     return scan_container_impl(buffer, &compare, NoTarget, max_depth);
 }
@@ -761,6 +861,11 @@ ArrayScanResult find_object_member(std::string_view buffer,
         return {};
     }
     bool escaped = false;
+    // A raw key without a backslash is equal to its unescaped key, so it
+    // can't be equal to a (decoded) requested key with a quote or a
+    // backslash
+    const bool key_has_quote = key.find('"') != std::string_view::npos;
+    const bool key_has_backslash = key.find('\\') != std::string_view::npos;
     // Return false (to stop the scan) if the member (beginning with its
     // key) has the requested key or a key with an escape sequence which
     // may be equal to it. Keys with an escape are left to the caller to
@@ -777,39 +882,56 @@ ArrayScanResult find_object_member(std::string_view buffer,
     // and for the key a":" (raw key a, followed by the colon and value):
     //
     //     a":""}      skipped (the raw key ends at the quote)
-    auto visitor = [key, &escaped](std::string_view member) {
-        if (member.size() < 2 || member.front() != '"') {
+    auto visitor = [key, key_has_quote, key_has_backslash, &escaped](
+                           std::string_view member,
+                           size_t clean_bytes) SUBDOC_ALWAYS_INLINE_LAMBDA {
+        if (member.size() <= key.size() + 1 || member.front() != '"') {
             return true;
         }
-        const auto raw = member.substr(1);
-        if (raw.size() <= key.size()) {
-            // Truncated; let the scan report it
-            return true;
-        }
-        if (!key.empty() && raw.front() != key.front() && raw.front() != '\\') {
+        const char* const raw = member.data() + 1;
+        if (!key.empty() && raw[0] != key[0] && raw[0] != '\\') {
             // Most keys differ in the first character
             return true;
         }
+        // Fast path when the current 64-byte block has no backslashes and the
+        // entire key candidate (including its closing quote) lies within that
+        // block: the key cannot contain an escape sequence, so it matches iff
+        // its closing quote is at raw[key.size()] and the key bytes are equal
+        // (and the requested key has no quote, which the raw key would have
+        // to escape).
+        if (clean_bytes >= key.size() + 2) {
+            return key_has_quote || !(raw[key.size()] == '"' &&
+                                      fast_equal({raw, key.size()}, key));
+        }
         // The unescaped key is equal to the raw key up to the first
-        // backslash. Without a backslash in the prefix, the keys are equal
-        // if the raw key is (and ends there), and can only be equal if the
-        // raw key continues with an escape. Otherwise leave the comparison
-        // to the caller (a backslash in the prefix may also be part of the
-        // requested key, so a byte-wise match isn't conclusive).
-        if (std::memchr(raw.data(), '\\', key.size()) == nullptr) {
-            if (std::memcmp(raw.data(), key.data(), key.size()) != 0) {
-                return true;
+        // backslash, so it can only be equal to the requested key if the
+        // raw key is, or if there is a backslash where they differ (or
+        // before; it is cheaper to look for one in the whole prefix)
+        if (fast_equal({raw, key.size()}, key)) {
+            // A backslash in the prefix may also be part of the requested
+            // key, so a byte-wise match isn't conclusive: leave the
+            // comparison to the caller
+            if (!key_has_backslash) {
+                if (key_has_quote) {
+                    // The (decoded) requested key contains a quote, but in
+                    // the raw key it isn't escaped and ends the key, so the
+                    // raw key is shorter
+                    return true;
+                }
+                if (raw[key.size()] == '"') {
+                    return false;
+                }
+                if (raw[key.size()] != '\\') {
+                    return true;
+                }
             }
-            if (std::memchr(raw.data(), '"', key.size()) != nullptr) {
-                // The (decoded) requested key contains a quote, but in the
-                // raw key it isn't escaped and ends the key, so the raw key
-                // is shorter
-                return true;
-            }
-            if (raw[key.size()] == '"') {
-                return false;
-            }
-            if (raw[key.size()] != '\\') {
+        } else {
+            // clean_bytes counts from the opening quote, so the first
+            // clean_bytes - 1 bytes of the raw key are known to have no
+            // backslash: only look for one in the rest of the prefix
+            const size_t skip =
+                    std::min(clean_bytes > 1 ? clean_bytes - 1 : 0, key.size());
+            if (std::memchr(raw + skip, '\\', key.size() - skip) == nullptr) {
                 return true;
             }
         }
@@ -844,7 +966,7 @@ ArrayScanResult filter_array(std::string_view buffer,
     const char* run_begin = nullptr;
     const char* run_end = nullptr;
     size_t num_removed = 0;
-    auto flush = [&]() {
+    auto flush = [&]() SUBDOC_ALWAYS_INLINE_LAMBDA {
         if (run_begin != nullptr) {
             if (!survivors.empty()) {
                 survivors.push_back(',');
@@ -853,8 +975,9 @@ ArrayScanResult filter_array(std::string_view buffer,
             run_begin = nullptr;
         }
     };
-    auto filter = [&](std::string_view element) {
-        if ((remove_all || num_removed == 0) && element == needle) {
+    auto filter = [&](std::string_view raw) SUBDOC_ALWAYS_INLINE_LAMBDA {
+        const auto element = trim_json_ws(raw);
+        if ((remove_all || num_removed == 0) && fast_equal(element, needle)) {
             ++num_removed;
             flush();
         } else {

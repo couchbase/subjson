@@ -10,6 +10,7 @@
 #pragma once
 
 #include "operations.h"
+#include <cstdint>
 #include <iostream>
 #include <string_view>
 
@@ -32,14 +33,28 @@ inline bool is_json_ws(char c) {
 }
 
 /**
- * Get the value without the JSON whitespace (see is_json_ws()) around it.
+ * Return `value` with leading and trailing JSON whitespace removed.
+ *
+ * Uses a fast guard for the common case of compact JSON tokens where neither
+ * the first nor the last byte is `<= 0x20`, avoiding loop setup and 64-bit
+ * bitmask materialization in hot element-scanning loops.
+ *
+ * @param value The string view to trim
+ * @return Subview of `value` without leading or trailing JSON whitespace
  */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
 inline std::string_view trim_json_ws(std::string_view value) {
-    while (!value.empty() && is_json_ws(value.front())) {
-        value.remove_prefix(1);
-    }
-    while (!value.empty() && is_json_ws(value.back())) {
-        value.remove_suffix(1);
+    if (!value.empty() && (static_cast<uint8_t>(value.front()) <= 0x20 ||
+                           static_cast<uint8_t>(value.back()) <= 0x20))
+            [[unlikely]] {
+        while (!value.empty() && is_json_ws(value.front())) {
+            value.remove_prefix(1);
+        }
+        while (!value.empty() && is_json_ws(value.back())) {
+            value.remove_suffix(1);
+        }
     }
     return value;
 }

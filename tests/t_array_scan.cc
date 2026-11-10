@@ -683,6 +683,17 @@ TEST(ArrayScanTest, FindObjectMember) {
     result = find_object_member(R"({"a":"","a\":\"":1})", R"(a":")", depth);
     ASSERT_EQ(ScanStatus::Escaped, result.status);
     EXPECT_EQ(1, result.found_index);
+    // The same within a 64-byte block without backslashes (the fast path
+    // of the scan), with a document longer than a block
+    const std::string padding(40, 'x');
+    const std::string longDoc = R"({")" + padding + R"(":0,"a":"","y":")" +
+                                std::string(80, 'y') + R"("})";
+    result = find_object_member(longDoc, R"(a":")", depth);
+    ASSERT_EQ(ScanStatus::Success, result.status);
+    EXPECT_EQ(3, result.num_elements);
+    result = find_object_member(longDoc, "a", depth);
+    ASSERT_EQ(ScanStatus::Found, result.status);
+    EXPECT_EQ(1, result.found_index);
 
     // Not an object, malformed and too deep
     EXPECT_EQ(ScanStatus::Malformed,
@@ -730,6 +741,9 @@ TEST(ArrayScanTest, FindObjectMemberLargeValues) {
 TEST(ArrayScanTest, FindObjectMemberRandom) {
     std::mt19937 gen(1234);
     for (int ii = 0; ii < 5000; ++ii) {
+        // Short keys, or keys of at least 8 bytes sharing a long prefix (so
+        // that fast_equal() has to compare the last 8 bytes and the rest)
+        const std::string prefix = ii % 2 ? "key-number-" : "k";
         // The keys as written in the document
         std::vector<std::string> keys;
         std::string obj = "{";
@@ -738,16 +752,16 @@ TEST(ArrayScanTest, FindObjectMemberRandom) {
             if (jj) {
                 obj += gen() % 2 ? "," : " ,\n";
             }
-            std::string key = "k" + std::to_string(gen() % 5);
+            std::string key = prefix + std::to_string(gen() % 5);
             if (gen() % 8 == 0) {
-                key = "k\\u003" + std::to_string(gen() % 5);
+                key = prefix + "\\u003" + std::to_string(gen() % 5);
             }
             keys.push_back(key);
             obj += "\"" + key + "\"" + (gen() % 2 ? ":" : " : ");
             randomScanValue(gen, obj, 1);
         }
         obj += "}";
-        const std::string key = "k" + std::to_string(gen() % 6);
+        const std::string key = prefix + std::to_string(gen() % 6);
 
         // The first member with the key, unless a key with an escape
         // sequence comes before it
@@ -774,6 +788,42 @@ TEST(ArrayScanTest, FindObjectMemberRandom) {
             EXPECT_EQ(index, result.found_index) << obj << " key: " << key;
             EXPECT_EQ('"', obj[result.element_offset]) << obj;
         }
+    }
+}
+
+/**
+ * Slide a member's key across the boundary between two 64-byte blocks: the
+ * shortcut taken when the rest of the block has no backslashes (and the
+ * search for a backslash in the part of the key after it) must give the same
+ * result wherever the key and its escape sequence are relative to the
+ * boundary.
+ */
+TEST(ArrayScanTest, FindObjectMemberAcrossBlockBoundary) {
+    using Subdoc::find_object_member;
+    constexpr size_t depth = 100;
+    const std::string key = "abcdefgh";
+    for (size_t padding = 30; padding <= 70; ++padding) {
+        const std::string prefix =
+                R"({"x":")" + std::string(padding, 'y') + R"(",")";
+        // The key written without escapes is found
+        auto result =
+                find_object_member(prefix + R"(abcdefgh":1})", key, depth);
+        ASSERT_EQ(ScanStatus::Found, result.status) << "padding " << padding;
+        EXPECT_EQ(1, result.found_index) << "padding " << padding;
+        EXPECT_EQ(prefix.size() - 1, result.element_offset)
+                << "padding " << padding;
+
+        // Written with an escape sequence (\u0063 is c), it's left to the
+        // caller to decode and compare
+        result =
+                find_object_member(prefix + R"(ab\u0063defgh":1})", key, depth);
+        ASSERT_EQ(ScanStatus::Escaped, result.status) << "padding " << padding;
+        EXPECT_EQ(1, result.found_index) << "padding " << padding;
+
+        // A key which only differs in its last byte isn't found
+        result = find_object_member(prefix + R"(abcdefgx":1})", key, depth);
+        ASSERT_EQ(ScanStatus::Success, result.status) << "padding " << padding;
+        EXPECT_EQ(2, result.num_elements) << "padding " << padding;
     }
 }
 
@@ -974,4 +1024,36 @@ TEST(ArrayScanTest, FindObjectMemberEdgeCases) {
             R"({"a":[)" + std::string(600, '1') + R"(,"b":1})";
     EXPECT_EQ(ScanStatus::Malformed,
               find_object_member(malformedLarge, "b", depth).status);
+
+    // The requested key is decoded: the path a\"b looks for the key a"b,
+    // which a raw key can only match when written with an escape (a\"b).
+    // Within a block without backslashes such a key can't match, and the
+    // comparison must not read past the end of the buffer (here followed by
+    // backslashes, which aren't part of it).
+    const std::string exactDoc = R"({"x":1,"aaaa":2})";
+    EXPECT_EQ(ScanStatus::Success,
+              find_object_member(exactDoc, R"(a"b)", depth).status);
+    const std::string paddedWithBackslashes = exactDoc + std::string(64, '\\');
+    const std::string_view exactView{paddedWithBackslashes.data(),
+                                     exactDoc.size()};
+    EXPECT_EQ(ScanStatus::Success,
+              find_object_member(exactView, R"(a"b)", depth).status);
+    EXPECT_EQ(ScanStatus::Success,
+              find_object_member(exactView, "aaab", depth).status);
+    auto result = find_object_member(exactView, "aaaa", depth);
+    ASSERT_EQ(ScanStatus::Found, result.status);
+    EXPECT_EQ(1, result.found_index);
+    EXPECT_EQ(ScanStatus::Success,
+              find_object_member(
+                      R"({"aaaaaaaaaaaaaaaaaaaaaaaa":1})", R"(a"b)", depth)
+                      .status);
+    // The key written with an escape in the document is left to the caller
+    // to decode and compare, as is a key with an escaped backslash for a
+    // requested key with a backslash
+    result = find_object_member(R"({"x":1,"a\"b":2})", R"(a"b)", depth);
+    ASSERT_EQ(ScanStatus::Escaped, result.status);
+    EXPECT_EQ(1, result.found_index);
+    result = find_object_member(R"({"x":1,"a\\b":2})", R"(a\b)", depth);
+    ASSERT_EQ(ScanStatus::Escaped, result.status);
+    EXPECT_EQ(1, result.found_index);
 }

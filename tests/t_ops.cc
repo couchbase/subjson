@@ -2936,4 +2936,23 @@ TEST_F(OpTests, testEmptyAppendAndMkdirPEdgeCases) {
             runOp(Command::DICT_ADD_P, "missing_obj.missing_arr[0].key", "1"));
     EXPECT_EQ(Error::PATH_ENOENT,
               runOp(Command::DICT_UPSERT_P, "a.b[0].c", "1"));
+
+    // Escaped quote in path key (`a\"b`) on a document without backslashes and
+    // on a document containing the escaped key
+    const std::string escPath = R"(a\"b)";
+    const std::string expectedDoc1 = R"({"x":1,"aaaa":2,"a\"b":3})";
+    const std::string expectedDoc2 = R"({"x":1,"a\"b":99})";
+
+    doc = R"({"x":1,"aaaa":2})";
+    op.set_doc(doc);
+    EXPECT_EQ(Error::PATH_ENOENT, runOp(Command::GET, escPath));
+    ASSERT_EQ(Error::SUCCESS, runOp(Command::DICT_UPSERT, escPath, "3"));
+    EXPECT_EQ(expectedDoc1, getNewDoc());
+
+    doc = R"({"x":1,"a\"b":2})";
+    op.set_doc(doc);
+    ASSERT_EQ(Error::SUCCESS, runOp(Command::GET, escPath));
+    EXPECT_EQ("2", res.matchloc().to_string());
+    ASSERT_EQ(Error::SUCCESS, runOp(Command::DICT_UPSERT, escPath, "99"));
+    EXPECT_EQ(expectedDoc2, getNewDoc());
 }
