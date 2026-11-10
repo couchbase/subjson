@@ -331,3 +331,22 @@ TEST_F(ValidateTest, testValueFlagsRequireParent) {
         }
     }
 }
+
+TEST_F(ValidateTest, testPrimitiveWithDeepContainerPrecedence) {
+    // When maxdepth >= 1, VALUE_PRIMITIVE rejects a container at its opening
+    // bracket (level 2) with ENOTPRIMITIVE before descending into its nested
+    // levels. When maxdepth == 0, level 2 already exceeds maxdepth, so
+    // ETOODEEP takes precedence.
+    const std::string deepContainer(40, '[');
+    const std::string closedDeepContainer =
+            deepContainer + "1" + std::string(40, ']');
+    const int mode = Validator::PARENT_ARRAY | Validator::VALUE_PRIMITIVE |
+                     Validator::VALUE_SINGLE;
+
+    EXPECT_EQ(Validator::ENOTPRIMITIVE,
+              Validator::validate(closedDeepContainer, nullptr, 2, mode));
+    EXPECT_EQ(Validator::ENOTPRIMITIVE,
+              Validator::validate(closedDeepContainer, nullptr, 1, mode));
+    EXPECT_EQ(Validator::ETOODEEP,
+              Validator::validate(closedDeepContainer, nullptr, 0, mode));
+}

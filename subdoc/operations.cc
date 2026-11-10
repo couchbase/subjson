@@ -9,6 +9,7 @@
  */
 
 #include "operations.h"
+#include "array_scan.h"
 #include "util.h"
 #include "validate.h"
 #include <JSON_checker.h>
@@ -843,34 +844,131 @@ Operation::do_arith_op()
     return Error::SUCCESS;
 }
 
-Error Operation::validate(int mode, size_t depth) const {
-    if (!m_userval.empty()) {
-        // A value consisting of only whitespace doesn't contain any JSON
-        // value. It must be rejected explicitly as it would otherwise pass
-        // the validation of array values ("[ ]" is a valid, empty, array),
-        // and be inserted as an empty element (e.g. [1, ] or [ ,1]).
-        if (std::all_of(m_userval.at,
-                        m_userval.at + m_userval.length,
-                        is_json_ws)) {
-            return Error::VALUE_CANTINSERT;
-        }
-        int rv = Validator::validate(m_userval, m_jsn, depth, mode);
-        switch (rv) {
-        case JSONSL_ERROR_SUCCESS:
-            // jsonsl checks the depth and the shape of the value, but it
-            // doesn't detect all invalid JSON; verify the syntax strictly
-            // as well so that the value can't produce an invalid document
-            if (!is_strictly_valid(mode)) {
-                return Error::VALUE_CANTINSERT;
-            }
-            return Error::SUCCESS;
-        case JSONSL_ERROR_LEVELS_EXCEEDED:
-            return Error::VALUE_ETOODEEP;
-        default:
-            return Error::VALUE_CANTINSERT;
-        }
+/** How a user value must be validated (see precheck_value()) */
+enum class ValuePrecheck {
+    /** The value must be validated with `Validator::validate()` */
+    NeedsJsonsl,
+    /** Validating the syntax with `is_strictly_valid()` is sufficient */
+    SyntaxOnly,
+    /** The value is invalid (a container where a primitive is required) */
+    Rejected,
+};
+
+/**
+ * Check whether the byte-by-byte `Validator::validate()` pass can be bypassed
+ * for a non-empty, whitespace-trimmed user value:
+ *
+ * - Values without a `[` or `{` anywhere (with `VALUE_SINGLE`) can't contain
+ *   a container, so they have a nesting depth of 1 and strict JSON syntax
+ *   validation (`is_strictly_valid()`, which also rejects multiple values)
+ *   is both necessary and sufficient. Looking for the brackets anywhere is
+ *   cheap and conservative: a string containing one (`"a[b"`) or malformed
+ *   input (`1[2]`) is left to jsonsl.
+ * - Single container values (`VALUE_SINGLE` starting with `[` or `{`) are
+ *   rejected immediately when `VALUE_PRIMITIVE` is required, or verified in
+ *   place with the SIMD structural scanner (`scan_container(trimmed, depth)`).
+ * - Multi-element array payloads (exactly `Validator::PARENT_ARRAY`, without
+ *   any `VALUE_*` flag) without a `[` or `{` anywhere, or consisting of a
+ *   single container that passes `scan_container(trimmed, depth)`, also only
+ *   require strict syntax validation.
+ *
+ * Any malformed or overly-deep container returns `NeedsJsonsl` so that
+ * `Validator::validate()` runs and preserves `jsonsl`'s exact error precedence
+ * (`VALUE_ETOODEEP` vs `VALUE_CANTINSERT`). Examples (mode, value -> result):
+ *
+ *     PARENT_DICT|VALUE_SINGLE, 42           SyntaxOnly
+ *     PARENT_DICT|VALUE_SINGLE, "a[b"        NeedsJsonsl (contains a '[')
+ *     PARENT_DICT|VALUE_SINGLE, {"a":[1]}    SyntaxOnly (if within depth)
+ *     PARENT_ARRAY|VALUE_SINGLE|VALUE_PRIMITIVE, [1]    Rejected
+ *     PARENT_ARRAY, 1,2,"x"                  SyntaxOnly
+ *     PARENT_ARRAY, 1,[2]                    NeedsJsonsl
+ *
+ * @param trimmed User value with leading and trailing JSON whitespace removed
+ * @param mode Validator mode flags (`PARENT_*` and `VALUE_*`)
+ * @param depth Maximum allowed nesting depth for the value
+ * @return How the value must be validated
+ */
+static ValuePrecheck precheck_value(std::string_view trimmed,
+                                    int mode,
+                                    size_t depth) {
+    if (depth < 1) {
+        // With a depth limit of 0 even a primitive is too deep: jsonsl
+        // reports VALUE_ETOODEEP for every value, before any other error
+        // (see testPrimitiveWithDeepContainerPrecedence)
+        return ValuePrecheck::NeedsJsonsl;
     }
-    return Error::VALUE_EMPTY;
+    const auto syntax_only_if = [](bool condition) {
+        return condition ? ValuePrecheck::SyntaxOnly
+                         : ValuePrecheck::NeedsJsonsl;
+    };
+    const auto is_scanned_container = [trimmed, depth]() {
+        const auto scan = Subdoc::scan_container(trimmed, depth);
+        return scan.status == Subdoc::ArrayScanResult::Status::Success &&
+               scan.length == trimmed.size();
+    };
+    const char first = trimmed.front();
+    const bool starts_container = (first == '[' || first == '{');
+    if ((mode & Subdoc::Validator::VALUE_SINGLE) != 0) {
+        if (!starts_container) {
+            return syntax_only_if(trimmed.find_first_of("[{") ==
+                                  std::string_view::npos);
+        }
+        if ((mode & Subdoc::Validator::VALUE_PRIMITIVE) != 0) {
+            return ValuePrecheck::Rejected;
+        }
+        return syntax_only_if(is_scanned_container());
+    }
+    if (mode == Subdoc::Validator::PARENT_ARRAY) {
+        if (!starts_container) {
+            return syntax_only_if(trimmed.find_first_of("[{") ==
+                                  std::string_view::npos);
+        }
+        return syntax_only_if(is_scanned_container());
+    }
+    return ValuePrecheck::NeedsJsonsl;
+}
+
+Error Operation::validate(int mode, size_t depth) const {
+    if (m_userval.empty()) {
+        return Error::VALUE_EMPTY;
+    }
+
+    // A value consisting of only whitespace doesn't contain any JSON
+    // value. It must be rejected explicitly as it would otherwise pass
+    // the validation of array values ("[ ]" is a valid, empty, array),
+    // and be inserted as an empty element (e.g. [1, ] or [ ,1]).
+    const std::string_view trimmed = trim_json_ws(m_userval.to_view());
+    if (trimmed.empty()) {
+        return Error::VALUE_CANTINSERT;
+    }
+
+    switch (precheck_value(trimmed, mode, depth)) {
+    case ValuePrecheck::Rejected:
+        return Error::VALUE_CANTINSERT;
+    case ValuePrecheck::SyntaxOnly:
+        if (!is_strictly_valid(mode)) {
+            return Error::VALUE_CANTINSERT;
+        }
+        return Error::SUCCESS;
+    case ValuePrecheck::NeedsJsonsl:
+        break;
+    }
+
+    int rv = Validator::validate(m_userval, m_jsn, depth, mode);
+    switch (rv) {
+    case JSONSL_ERROR_SUCCESS:
+        // jsonsl checks the depth and the shape of the value, but it
+        // doesn't detect all invalid JSON; verify the syntax strictly
+        // as well so that the value can't produce an invalid document
+        if (!is_strictly_valid(mode)) {
+            return Error::VALUE_CANTINSERT;
+        }
+        return Error::SUCCESS;
+    case JSONSL_ERROR_LEVELS_EXCEEDED:
+        return Error::VALUE_ETOODEEP;
+    default:
+        return Error::VALUE_CANTINSERT;
+    }
 }
 
 /**

@@ -9,8 +9,10 @@
  */
 #include "subdoc-tests-common.h"
 #include "subdoc/validate.h"
+#include <JSON_checker.h>
 #include <cstring>
 #include <memory>
+#include <random>
 
 using namespace Subdoc;
 
@@ -2906,6 +2908,144 @@ TEST_F(OpTests, testErrorDescriptionsAndMiscApis) {
     EXPECT_EQ("hello", res.matchloc().to_string());
 }
 
+/**
+ * Operation::validate() only validates some values with jsonsl (see
+ * precheck_value() in operations.cc). Check that it returns the same result
+ * for random (valid and invalid) values as validating every value with
+ * jsonsl and then with the strict JSON validator, for the commands which
+ * validate a value and all path depths (which determine the depth limit).
+ */
+TEST_F(OpTests, ValidateValueSameAsJsonsl) {
+    struct ValidatedCommand {
+        Command command;
+        int mode;
+        /** The value may add a level (PATH_HAS_NEWKEY) */
+        bool newKey;
+    };
+    const int primitive = Validator::PARENT_ARRAY | Validator::VALUE_PRIMITIVE |
+                          Validator::VALUE_SINGLE;
+    const std::array<ValidatedCommand, 9> commands = {{
+            {Command::REPLACE,
+             Validator::PARENT_DICT | Validator::VALUE_SINGLE,
+             true},
+            {Command::DICT_UPSERT,
+             Validator::PARENT_DICT | Validator::VALUE_SINGLE,
+             true},
+            {Command::ARRAY_APPEND, Validator::PARENT_ARRAY, false},
+            {Command::ARRAY_PREPEND, Validator::PARENT_ARRAY, false},
+            {Command::ARRAY_INSERT, Validator::PARENT_ARRAY, true},
+            {Command::ARRAY_ADD_UNIQUE, primitive, false},
+            {Command::ARRAY_REMOVE_FIRST, primitive, false},
+            {Command::ARRAY_REMOVE_ALL, primitive, false},
+            {Command::ARRAY_INDEX_OF, primitive, false},
+    }};
+
+    std::mt19937 gen(0x5eed);
+    auto pick = [&gen](size_t bound) -> size_t { return gen() % bound; };
+    // A random value nested up to about maxDepth levels
+    std::function<std::string(size_t)> value =
+            [&](size_t maxDepth) -> std::string {
+        switch (pick(maxDepth == 0 ? 4 : 7)) {
+        case 0:
+            return std::to_string(pick(1000));
+        case 1:
+            return R"("s[{")";
+        case 2:
+            return pick(2) ? "true" : "null";
+        case 3:
+            return R"("x")";
+        case 4:
+        case 5: {
+            std::string out = "[";
+            const size_t elements = pick(3);
+            for (size_t ii = 0; ii < elements; ++ii) {
+                out += (ii ? "," : "") + value(maxDepth - 1);
+            }
+            return out + "]";
+        }
+        default: {
+            std::string out = "{";
+            const size_t members = pick(3);
+            for (size_t ii = 0; ii < members; ++ii) {
+                out += std::string(ii ? "," : "") + "\"k" + std::to_string(ii) +
+                       "\":" + value(maxDepth - 1);
+            }
+            return out + "}";
+        }
+        }
+    };
+    static constexpr std::string_view alphabet = "[]{},:\" 1tx";
+
+    JSON_checker::Validator checker;
+    for (size_t iteration = 0; iteration < 20000; ++iteration) {
+        // One or more values (multiple values are valid for some commands),
+        // some of them malformed or surrounded by whitespace
+        std::string val;
+        const size_t parts = 1 + pick(3);
+        for (size_t ii = 0; ii < parts; ++ii) {
+            if (ii) {
+                val += pick(2) ? "," : " ";
+            }
+            val += value(pick(3) == 0 ? pick(Limits::MAX_COMPONENTS + 2) : 2);
+        }
+        if (pick(5) == 0) {
+            val[pick(val.size())] = alphabet[pick(alphabet.size())];
+        }
+        if (pick(4) == 0) {
+            val = " " + val + "\n";
+        }
+
+        // A path of a random depth (within the limit of components) to an
+        // array in nested objects, or to its first element for ARRAY_INSERT
+        const auto& [command, mode, newKey] = commands[pick(commands.size())];
+        const bool insert = command == Command::ARRAY_INSERT;
+        const size_t components =
+                1 + pick(Limits::MAX_COMPONENTS - (insert ? 2 : 1));
+        std::string doc;
+        std::string path;
+        for (size_t ii = 0; ii < components; ++ii) {
+            doc += R"({"a":)";
+            path += ii ? ".a" : "a";
+        }
+        doc += "[1]" + std::string(components, '}');
+        size_t pathSize = components + 1; // Including the root
+        if (insert) {
+            path += "[0]";
+            ++pathSize;
+        }
+        const size_t depth =
+                Limits::MAX_COMPONENTS + (newKey ? 1 : 0) - pathSize;
+
+        // The result of validating the value with jsonsl and then strictly
+        Error expected = Error::SUCCESS;
+        const auto rv = Validator::validate(
+                val, nullptr, static_cast<int>(depth), mode);
+        if (rv == JSONSL_ERROR_LEVELS_EXCEEDED) {
+            expected = Error::VALUE_ETOODEEP;
+        } else if (rv != JSONSL_ERROR_SUCCESS) {
+            expected = Error::VALUE_CANTINSERT;
+        } else if (!((mode & ~Validator::VALUE_PRIMITIVE) ==
+                                     Validator::PARENT_ARRAY
+                             ? checker.validateChunks({"[", val, "]"})
+                             : checker.validate(val))) {
+            expected = Error::VALUE_CANTINSERT;
+        }
+
+        op.set_doc(doc);
+        const auto status = runOp(command, path, val);
+        if (expected == Error::SUCCESS) {
+            // The operation may fail for other reasons (such as an element
+            // which already exists), but not because of the value
+            EXPECT_NE(Error::VALUE_CANTINSERT, status)
+                    << command << " " << path << " " << val;
+            EXPECT_NE(Error::VALUE_ETOODEEP, status)
+                    << command << " " << path << " " << val;
+        } else {
+            EXPECT_EQ(expected, status) << command << " " << path << " " << val;
+        }
+    }
+}
+
 TEST_F(OpTests, testEmptyAppendAndMkdirPEdgeCases) {
     // Root-level ARRAY_APPEND (do_empty_append) with trailing whitespace,
     // whitespace inside empty brackets, single ']', and whitespace before ']'
@@ -2955,4 +3095,31 @@ TEST_F(OpTests, testEmptyAppendAndMkdirPEdgeCases) {
     EXPECT_EQ("2", res.matchloc().to_string());
     ASSERT_EQ(Error::SUCCESS, runOp(Command::DICT_UPSERT, escPath, "99"));
     EXPECT_EQ(expectedDoc2, getNewDoc());
+
+    // VALUE_PRIMITIVE operations with a container nested deeper than the
+    // depth limit return VALUE_CANTINSERT when the path allows at least one
+    // level of value nesting, and VALUE_ETOODEEP when the path itself is at
+    // the maximum component depth (maxdepth == 0).
+    const std::string deepVal =
+            std::string(40, '[') + "1" + std::string(40, ']');
+    doc = R"({"a":[1]})";
+    op.set_doc(doc);
+    for (const uint8_t cmd : {Command::ARRAY_ADD_UNIQUE,
+                              Command::ARRAY_REMOVE_FIRST,
+                              Command::ARRAY_REMOVE_ALL,
+                              Command::ARRAY_INDEX_OF}) {
+        EXPECT_EQ(Error::VALUE_CANTINSERT, runOp(cmd, "a", deepVal));
+    }
+    EXPECT_EQ(Error::DELTA_EINVAL, runOp(Command::COUNTER, "a", deepVal));
+
+    std::string maxPath = "a";
+    for (size_t idx = 1; idx < Subdoc::Limits::MAX_COMPONENTS - 1; ++idx) {
+        maxPath += ".a";
+    }
+    for (const uint8_t cmd : {Command::ARRAY_ADD_UNIQUE,
+                              Command::ARRAY_REMOVE_FIRST,
+                              Command::ARRAY_REMOVE_ALL,
+                              Command::ARRAY_INDEX_OF}) {
+        EXPECT_EQ(Error::VALUE_ETOODEEP, runOp(cmd, maxPath, deepVal));
+    }
 }
