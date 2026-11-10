@@ -888,6 +888,40 @@ TEST(ArrayScanTest, PrevEscapedIntoFindUnescapedQuote) {
     }
 }
 
+TEST(ArrayScanTest, BackslashRunsAcrossBlocks) {
+    // Runs of 1 to 7 backslashes ending at every offset around the first two
+    // 64 byte block boundaries, followed by a quote which is escaped if the
+    // run has an odd length. Covers runs handled by the bit-parallel path of
+    // find_escaped() (1 and 2) and by the slow path (3 or more), runs split
+    // across two blocks, and runs ending at the last byte of a block.
+    for (size_t runLength = 1; runLength <= 7; ++runLength) {
+        for (size_t runEnd = 1; runEnd < 140; ++runEnd) {
+            if (runEnd < runLength) {
+                continue;
+            }
+            // The opening quote is at index 0 and the run ends at (and
+            // includes) index runEnd
+            const std::string body = std::string(runEnd - runLength, 'x') +
+                                     std::string(runLength, '\\');
+            const bool quoteEscaped = (runLength % 2) == 1;
+            const std::string str = "\"" + body + "\"" +
+                                    (quoteEscaped ? "tail\"" : "") +
+                                    std::string(70, 'y') + "\"";
+            const size_t expectedEnd =
+                    quoteEscaped ? body.size() + 6 : body.size() + 1;
+            EXPECT_EQ(expectedEnd, Subdoc::find_string_end(str))
+                    << "runLength=" << runLength << " runEnd=" << runEnd;
+
+            // The same string as an element of an array, which is scanned
+            // with classify() rather than classify_string()
+            const std::string array =
+                    "[" + str.substr(0, expectedEnd + 1) + ",42]";
+            EXPECT_EQ(ScanStatus::Found, scan_array(array, "42").status)
+                    << "runLength=" << runLength << " runEnd=" << runEnd;
+        }
+    }
+}
+
 TEST(ArrayScanTest, ZeroDepthAndUnclosedWhitespaceContainers) {
     std::string survivors;
     EXPECT_EQ(ScanStatus::TooDeep, Subdoc::scan_container("{}", 0).status);

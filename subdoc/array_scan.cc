@@ -37,10 +37,11 @@
 #endif
 
 /**
- * Force inlining of classify(). It is called once per 64 byte block in the
- * inner loop of the scanner, and the compiler doesn't always inline it (GCC
- * at -O2 emits a call returning the masks through memory, and with AVX2 a
- * vzeroupper on every call).
+ * Force inlining of the helper functions of the scanner. classify() and the
+ * helpers it uses are called once per 64 byte block in the inner loop of
+ * the scanner, and the compiler doesn't always inline them (GCC at -O2 emits
+ * a call returning the masks through memory, and with AVX2 a vzeroupper on
+ * every call).
  */
 #if defined(_MSC_VER)
 #define SUBDOC_ALWAYS_INLINE __forceinline
@@ -65,104 +66,152 @@ struct BlockMasks {
     uint64_t comma;
 };
 
+/** Bitmasks for quote and backslash characters in a 64 byte block */
+struct StringMasks {
+    uint64_t quote;
+    uint64_t backslash;
+};
+
+// The vector helpers used by classify() and classify_string(): a 64 byte
+// block is loaded as VectorChunks with load_chunks(), and match_chunks()
+// gives the mask of the bytes equal to a character.
 #if defined(SUBDOC_ARRAY_SCAN_NEON)
+struct VectorChunks {
+    uint8x16_t chunk0;
+    uint8x16_t chunk1;
+    uint8x16_t chunk2;
+    uint8x16_t chunk3;
+};
+
+SUBDOC_ALWAYS_INLINE VectorChunks load_chunks(const char* block) {
+    const auto* ptr = reinterpret_cast<const uint8_t*>(block);
+    return {vld1q_u8(ptr),
+            vld1q_u8(ptr + 16),
+            vld1q_u8(ptr + 32),
+            vld1q_u8(ptr + 48)};
+}
+
+/** Set bit 0x20 (the case bit of letters) in every byte */
+SUBDOC_ALWAYS_INLINE VectorChunks fold_case(const VectorChunks& chunks) {
+    const uint8x16_t case_bit = vdupq_n_u8(0x20);
+    return {vorrq_u8(chunks.chunk0, case_bit),
+            vorrq_u8(chunks.chunk1, case_bit),
+            vorrq_u8(chunks.chunk2, case_bit),
+            vorrq_u8(chunks.chunk3, case_bit)};
+}
+
 /**
  * Build a 64 bit mask from 4 vectors where each lane is either 0xff or 0
  * (NEON lacks an equivalent to SSE's movemask)
  */
-inline uint64_t movemask(uint8x16_t v0,
-                         uint8x16_t v1,
-                         uint8x16_t v2,
-                         uint8x16_t v3) {
+SUBDOC_ALWAYS_INLINE uint64_t movemask(uint8x16_t vec0,
+                                       uint8x16_t vec1,
+                                       uint8x16_t vec2,
+                                       uint8x16_t vec3) {
     const uint8x16_t bits = {
             1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-    uint8x16_t sum0 = vpaddq_u8(vandq_u8(v0, bits), vandq_u8(v1, bits));
-    uint8x16_t sum1 = vpaddq_u8(vandq_u8(v2, bits), vandq_u8(v3, bits));
+    uint8x16_t sum0 = vpaddq_u8(vandq_u8(vec0, bits), vandq_u8(vec1, bits));
+    uint8x16_t sum1 = vpaddq_u8(vandq_u8(vec2, bits), vandq_u8(vec3, bits));
     sum0 = vpaddq_u8(sum0, sum1);
     sum0 = vpaddq_u8(sum0, sum0);
     return vgetq_lane_u64(vreinterpretq_u64_u8(sum0), 0);
 }
 
-SUBDOC_ALWAYS_INLINE BlockMasks classify(const char* block) {
-    const auto* ptr = reinterpret_cast<const uint8_t*>(block);
-    std::array<uint8x16_t, 4> chunks{{vld1q_u8(ptr),
-                                      vld1q_u8(ptr + 16),
-                                      vld1q_u8(ptr + 32),
-                                      vld1q_u8(ptr + 48)}};
-    // '[' (0x5b) and '{' (0x7b) only differ in bit 0x20, and so do
-    // ']' (0x5d) and '}' (0x7d)
-    const uint8x16_t case_bit = vdupq_n_u8(0x20);
-    auto match = [&chunks](auto transform, uint8_t ch) {
-        const uint8x16_t needle = vdupq_n_u8(ch);
-        return movemask(vceqq_u8(transform(chunks[0]), needle),
-                        vceqq_u8(transform(chunks[1]), needle),
-                        vceqq_u8(transform(chunks[2]), needle),
-                        vceqq_u8(transform(chunks[3]), needle));
-    };
-    auto identity = [](uint8x16_t v) { return v; };
-    auto fold = [case_bit](uint8x16_t v) { return vorrq_u8(v, case_bit); };
-    return {.quote = match(identity, '"'),
-            .backslash = match(identity, '\\'),
-            .open = match(fold, '{'),
-            .close = match(fold, '}'),
-            .comma = match(identity, ',')};
+/** Get the mask of the bytes equal to ch */
+SUBDOC_ALWAYS_INLINE uint64_t match_chunks(const VectorChunks& chunks,
+                                           char ch) {
+    const uint8x16_t needle = vdupq_n_u8(static_cast<uint8_t>(ch));
+    return movemask(vceqq_u8(chunks.chunk0, needle),
+                    vceqq_u8(chunks.chunk1, needle),
+                    vceqq_u8(chunks.chunk2, needle),
+                    vceqq_u8(chunks.chunk3, needle));
 }
 #elif defined(SUBDOC_ARRAY_SCAN_AVX2)
-SUBDOC_ALWAYS_INLINE BlockMasks classify(const char* block) {
-    const __m256i chunk0 =
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block));
-    const __m256i chunk1 =
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 32));
-    // '[' (0x5b) and '{' (0x7b) only differ in bit 0x20, and so do
-    // ']' (0x5d) and '}' (0x7d)
+struct VectorChunks {
+    __m256i chunk0;
+    __m256i chunk1;
+};
+
+SUBDOC_ALWAYS_INLINE VectorChunks load_chunks(const char* block) {
+    return {_mm256_loadu_si256(reinterpret_cast<const __m256i*>(block)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 32))};
+}
+
+/** Set bit 0x20 (the case bit of letters) in every byte */
+SUBDOC_ALWAYS_INLINE VectorChunks fold_case(const VectorChunks& chunks) {
     const __m256i case_bit = _mm256_set1_epi8(0x20);
-    auto match = [chunk0, chunk1](auto transform, char ch) {
-        const __m256i needle = _mm256_set1_epi8(ch);
-        const auto mask0 = static_cast<uint32_t>(_mm256_movemask_epi8(
-                _mm256_cmpeq_epi8(transform(chunk0), needle)));
-        const auto mask1 = static_cast<uint32_t>(_mm256_movemask_epi8(
-                _mm256_cmpeq_epi8(transform(chunk1), needle)));
-        return uint64_t(mask0) | (uint64_t(mask1) << 32);
-    };
-    auto identity = [](__m256i v) { return v; };
-    auto fold = [case_bit](__m256i v) { return _mm256_or_si256(v, case_bit); };
-    return {.quote = match(identity, '"'),
-            .backslash = match(identity, '\\'),
-            .open = match(fold, '{'),
-            .close = match(fold, '}'),
-            .comma = match(identity, ',')};
+    return {_mm256_or_si256(chunks.chunk0, case_bit),
+            _mm256_or_si256(chunks.chunk1, case_bit)};
+}
+
+/** Get the mask of the bytes equal to ch */
+SUBDOC_ALWAYS_INLINE uint64_t match_chunks(const VectorChunks& chunks,
+                                           char ch) {
+    const __m256i needle = _mm256_set1_epi8(ch);
+    const auto mask0 = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunks.chunk0, needle)));
+    const auto mask1 = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunks.chunk1, needle)));
+    return uint64_t(mask0) | (uint64_t(mask1) << 32);
 }
 #elif defined(SUBDOC_ARRAY_SCAN_SSE2)
-SUBDOC_ALWAYS_INLINE BlockMasks classify(const char* block) {
-    // Separate variables rather than a std::array, as GCC ignores the
-    // attributes of __m128i used as a template argument (and warns)
-    const __m128i chunk0 =
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(block));
-    const __m128i chunk1 =
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 16));
-    const __m128i chunk2 =
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 32));
-    const __m128i chunk3 =
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 48));
-    // '[' (0x5b) and '{' (0x7b) only differ in bit 0x20, and so do
-    // ']' (0x5d) and '}' (0x7d)
+// Separate members rather than a std::array, as GCC ignores the attributes
+// of __m128i used as a template argument (and warns)
+struct VectorChunks {
+    __m128i chunk0;
+    __m128i chunk1;
+    __m128i chunk2;
+    __m128i chunk3;
+};
+
+SUBDOC_ALWAYS_INLINE VectorChunks load_chunks(const char* block) {
+    return {_mm_loadu_si128(reinterpret_cast<const __m128i*>(block)),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 16)),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 32)),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 48))};
+}
+
+/** Set bit 0x20 (the case bit of letters) in every byte */
+SUBDOC_ALWAYS_INLINE VectorChunks fold_case(const VectorChunks& chunks) {
     const __m128i case_bit = _mm_set1_epi8(0x20);
-    auto match = [chunk0, chunk1, chunk2, chunk3](auto transform, char ch) {
-        const __m128i needle = _mm_set1_epi8(ch);
-        auto bits = [&transform, needle](__m128i chunk) {
-            return uint64_t(static_cast<uint32_t>(_mm_movemask_epi8(
-                    _mm_cmpeq_epi8(transform(chunk), needle))));
-        };
-        return bits(chunk0) | (bits(chunk1) << 16) | (bits(chunk2) << 32) |
-               (bits(chunk3) << 48);
+    return {_mm_or_si128(chunks.chunk0, case_bit),
+            _mm_or_si128(chunks.chunk1, case_bit),
+            _mm_or_si128(chunks.chunk2, case_bit),
+            _mm_or_si128(chunks.chunk3, case_bit)};
+}
+
+/** Get the mask of the bytes equal to ch */
+SUBDOC_ALWAYS_INLINE uint64_t match_chunks(const VectorChunks& chunks,
+                                           char ch) {
+    const __m128i needle = _mm_set1_epi8(ch);
+    auto bits = [needle](__m128i chunk) {
+        return uint64_t(static_cast<uint32_t>(
+                _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, needle))));
     };
-    auto identity = [](__m128i v) { return v; };
-    auto fold = [case_bit](__m128i v) { return _mm_or_si128(v, case_bit); };
-    return {.quote = match(identity, '"'),
-            .backslash = match(identity, '\\'),
-            .open = match(fold, '{'),
-            .close = match(fold, '}'),
-            .comma = match(identity, ',')};
+    return bits(chunks.chunk0) | (bits(chunks.chunk1) << 16) |
+           (bits(chunks.chunk2) << 32) | (bits(chunks.chunk3) << 48);
+}
+#endif
+
+#if defined(SUBDOC_ARRAY_SCAN_NEON) || defined(SUBDOC_ARRAY_SCAN_AVX2) || \
+        defined(SUBDOC_ARRAY_SCAN_SSE2)
+SUBDOC_ALWAYS_INLINE BlockMasks classify(const char* block) {
+    const auto chunks = load_chunks(block);
+    // '[' (0x5b) and '{' (0x7b) only differ in bit 0x20, and so do
+    // ']' (0x5d) and '}' (0x7d): fold the case bit once per vector to
+    // match both with one comparison
+    const auto folded = fold_case(chunks);
+    return {.quote = match_chunks(chunks, '"'),
+            .backslash = match_chunks(chunks, '\\'),
+            .open = match_chunks(folded, '{'),
+            .close = match_chunks(folded, '}'),
+            .comma = match_chunks(chunks, ',')};
+}
+
+SUBDOC_ALWAYS_INLINE StringMasks classify_string(const char* block) {
+    const auto chunks = load_chunks(block);
+    return {.quote = match_chunks(chunks, '"'),
+            .backslash = match_chunks(chunks, '\\')};
 }
 #else
 SUBDOC_ALWAYS_INLINE BlockMasks classify(const char* block) {
@@ -193,19 +242,53 @@ SUBDOC_ALWAYS_INLINE BlockMasks classify(const char* block) {
     }
     return masks;
 }
+
+SUBDOC_ALWAYS_INLINE StringMasks classify_string(const char* block) {
+    StringMasks masks{};
+    for (size_t ii = 0; ii < BlockSize; ++ii) {
+        const uint64_t bit = uint64_t(1) << ii;
+        if (block[ii] == '"') {
+            masks.quote |= bit;
+        } else if (block[ii] == '\\') {
+            masks.backslash |= bit;
+        }
+    }
+    return masks;
+}
 #endif
 
 /**
  * Compute the mask of characters which are escaped by a preceding
  * backslash.
  *
+ * Uses a branchless O(1) bit-parallel fast path whenever there are no runs
+ * of 3 or more consecutive backslashes in the block (which handles any
+ * combination of single escapes like `\"` and doubled backslashes `\\` in a
+ * few bitwise instructions), falling back to a bit-scanning loop only for
+ * runs of 3+ consecutive backslashes. Example of the fast path, with the
+ * bits in the order of the characters (bit 0 first):
+ *
+ *     block       a \ " b \ \ " c
+ *     backslash   . 1 . . 1 1 . .
+ *     pairs       . . . . 1 . . .    (the first backslash of a pair)
+ *     singles     . 1 . . . . . .
+ *     escaped     . . 1 . . 1 . .    ((pairs | singles) << 1)
+ *
+ * The quote following the single backslash and the second backslash of the
+ * pair are escaped, and the quote following the pair isn't. A single
+ * backslash in the last byte of the block escapes the first byte of the
+ * next block (prev_escaped).
+ *
  * @param backslash The mask of backslashes in the block
  * @param prev_escaped [in/out] Set if the first character in the block is
  *                     escaped by the last character in the previous block,
  *                     and updated to tell if the first character in the
  *                     next block is escaped.
+ * @return The mask of the characters escaped by a backslash (one which
+ *         isn't itself escaped)
  */
-uint64_t find_escaped(uint64_t backslash, bool& prev_escaped) {
+SUBDOC_ALWAYS_INLINE uint64_t find_escaped(uint64_t backslash,
+                                           bool& prev_escaped) {
     uint64_t escaped = 0;
     if (prev_escaped) {
         // The first character is escaped (and if it is a backslash it
@@ -214,7 +297,19 @@ uint64_t find_escaped(uint64_t backslash, bool& prev_escaped) {
         backslash &= ~uint64_t(1);
         prev_escaped = false;
     }
-    // Backslashes are rare in most documents so just walk them one by one
+    if ((backslash & (backslash << 1) & (backslash << 2)) == 0) [[likely]] {
+        // No run of 3+ consecutive backslashes: every contiguous run of
+        // backslashes has length 1 (isolated '\') or length 2 ('\\').
+        // For each pair '\\', `pairs` has a bit at the first '\', and
+        // `singles` has bits at all isolated '\' positions. Both escape the
+        // character immediately following them, while the second '\' of a
+        // pair is itself escaped and does not escape the character after it.
+        const uint64_t pairs = backslash & (backslash >> 1);
+        const uint64_t singles = backslash ^ (pairs | (pairs << 1));
+        const uint64_t active = pairs | singles;
+        prev_escaped = (singles >> (BlockSize - 1)) != 0;
+        return escaped | (active << 1);
+    }
     while (backslash) {
         const auto idx = std::countr_zero(backslash);
         if (idx == BlockSize - 1) {
@@ -232,8 +327,15 @@ uint64_t find_escaped(uint64_t backslash, bool& prev_escaped) {
  * Compute a mask where bit N is set if there is an odd number of bits set
  * in the input from bit 0 to N (inclusive). Applied to the mask of
  * (unescaped) quotes this gives the mask of the characters inside strings.
+ *
+ * Computed with a 6-step shift-XOR cascade, which stays entirely in
+ * general-purpose registers (avoiding GPR-to-NEON round-trip transfers on
+ * ARM64).
+ *
+ * @param bits Bitmask of unescaped quote positions in the 64-byte block
+ * @return Bitmask with bit N set for every byte inside a JSON string literal
  */
-uint64_t prefix_xor(uint64_t bits) {
+SUBDOC_ALWAYS_INLINE uint64_t prefix_xor(uint64_t bits) {
     bits ^= bits << 1;
     bits ^= bits << 2;
     bits ^= bits << 4;
@@ -278,7 +380,7 @@ size_t find_unescaped_quote(const char* begin,
             std::memcpy(tail.data(), block, size - offset);
             block = tail.data();
         }
-        const auto masks = classify(block);
+        const auto masks = classify_string(block);
         uint64_t quotes = masks.quote;
         if (masks.backslash || prev_escaped) {
             quotes &= ~find_escaped(masks.backslash, prev_escaped);
