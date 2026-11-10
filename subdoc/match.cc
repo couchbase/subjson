@@ -19,6 +19,7 @@
 #include "util.h"
 #include "validate.h"
 #include <algorithm>
+#include <cstring>
 #include <optional>
 
 using namespace Subdoc;
@@ -749,28 +750,154 @@ int Match::exec_match_simple(const char* value,
 }
 
 /**
+ * Check whether the string slice (beginning and ending with `"`, where the
+ * closing quote was located by `find_string_end()`) contains only plain
+ * unescaped ASCII/UTF-8 characters (>= 0x20) or simple 2-character JSON
+ * escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`). Returns false if
+ * the string contains any control character (< 0x20) or `\uXXXX` escape so
+ * that `jsonsl` can validate it.
+ *
+ * @param str The JSON string token including its surrounding quotes
+ * @return true if the string is valid without needing jsonsl validation
+ */
+static bool is_simple_valid_string(std::string_view str) {
+    if (str.size() < 2 || str.front() != '"' || str.back() != '"') {
+        return false;
+    }
+    const std::string_view body = str.substr(1, str.size() - 2);
+    for (size_t idx = 0; idx < body.size(); ++idx) {
+        const auto ch = static_cast<uint8_t>(body[idx]);
+        if (ch < 0x20) {
+            return false;
+        }
+        if (ch == '\\') {
+            if (idx + 1 >= body.size()) {
+                return false;
+            }
+            const char esc = body[++idx];
+            switch (esc) {
+            case '"':
+            case '\\':
+            case '/':
+            case 'b':
+            case 'f':
+            case 'n':
+            case 'r':
+            case 't':
+                break;
+            default:
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * Attempt to classify a primitive JSON token (`true`, `false`, `null`, or a
+ * base-10 integer without exponent/fraction) directly without invoking
+ * `jsonsl`.
+ *
+ * @param token The trimmed primitive JSON token
+ * @return The `jsonsl_special_flags_t` bitmask of the token (which is of the
+ *         type `JSONSL_T_SPECIAL`), or `std::nullopt` if jsonsl must parse it
+ */
+static std::optional<int> classify_special(std::string_view token) {
+    if (token.empty()) {
+        return std::nullopt;
+    }
+    const char first = token.front();
+    if (first == 't') {
+        if (token == "true") {
+            return JSONSL_SPECIALf_TRUE;
+        }
+        return std::nullopt;
+    }
+    if (first == 'f') {
+        if (token == "false") {
+            return JSONSL_SPECIALf_FALSE;
+        }
+        return std::nullopt;
+    }
+    if (first == 'n') {
+        if (token == "null") {
+            return JSONSL_SPECIALf_NULL;
+        }
+        return std::nullopt;
+    }
+    if (first == '-' || (first >= '0' && first <= '9')) {
+        std::string_view digits = token;
+        const bool is_neg = (first == '-');
+        if (is_neg) {
+            digits.remove_prefix(1);
+            if (digits.empty()) {
+                return std::nullopt;
+            }
+        }
+        if (digits == "0") {
+            // As jsonsl: -0 is signed (and 0 unsigned)
+            return is_neg ? JSONSL_SPECIALf_SIGNED : JSONSL_SPECIALf_UNSIGNED;
+        }
+        if (digits.front() < '1' || digits.front() > '9') {
+            return std::nullopt;
+        }
+        for (const char ch : digits) {
+            if (ch < '0' || ch > '9') {
+                return std::nullopt;
+            }
+        }
+        return is_neg ? JSONSL_SPECIALf_SIGNED : JSONSL_SPECIALf_UNSIGNED;
+    }
+    return std::nullopt;
+}
+
+/**
  * Fill in the type, flags and number of children of the element located
  * by scan_matched_last_element() or scan_matched_index() (in
  * #loc_deepest). The children of a container are counted with
- * scan_container() (its depth was checked when it was located). A
- * primitive is parsed by jsonsl, wrapped in an array (without copying it)
- * so that jsonsl can tell where it ends.
+ * scan_container() (its depth was checked when it was located). Common
+ * primitives (strings, integers, booleans, null) are classified directly;
+ * unusual tokens (floats, `\u` escapes, or malformed primitives) fall back
+ * to jsonsl, wrapped in an array (without copying) so that jsonsl can tell
+ * where the element ends.
  */
 void Match::describe_scanned_element(jsonsl_t jsn) {
     element_scanned = false;
+    if (loc_deepest.length == 0) {
+        status = JSONSL_ERROR_GENERIC;
+        return;
+    }
 
-    if (*loc_deepest.at == '[' || *loc_deepest.at == '{') {
+    const char first = *loc_deepest.at;
+    if (first == '[' || first == '{') {
         const auto result =
                 scan_container({loc_deepest.at, loc_deepest.length});
-        if (result.status != ArrayScanResult::Status::Success) {
+        if (result.status != ArrayScanResult::Status::Success ||
+            result.length != loc_deepest.length) {
             status = JSONSL_ERROR_GENERIC;
             return;
         }
-        const bool object = *loc_deepest.at == '{';
+        const bool object = first == '{';
         type = object ? JSONSL_T_OBJECT : JSONSL_T_LIST;
         sflags = 0;
         // jsonsl counts both the keys and the values in an object
         num_children = object ? result.num_elements * 2 : result.num_elements;
+        return;
+    }
+
+    const std::string_view token{loc_deepest.at, loc_deepest.length};
+    if (first == '"') {
+        if (find_string_end(token) == token.size() - 1 &&
+            is_simple_valid_string(token)) {
+            type = JSONSL_T_STRING;
+            sflags = 0;
+            num_children = 0;
+            return;
+        }
+    } else if (const auto special_flags = classify_special(token)) {
+        type = JSONSL_T_SPECIAL;
+        sflags = *special_flags;
+        num_children = 0;
         return;
     }
 
@@ -806,6 +933,469 @@ void Match::describe_scanned_element(jsonsl_t jsn) {
     type = element.type;
     sflags = element.sflags;
     num_children = element.num_children;
+}
+
+/**
+ * Advance `ptr` past any JSON insignificant whitespace characters up to `end`.
+ *
+ * @param ptr Starting pointer
+ * @param end One past the end of the buffer
+ * @return Pointer to the first non-whitespace byte in `[ptr, end]`, or `end`
+ */
+static const char* skip_json_ws(const char* ptr, const char* end) noexcept {
+    while (ptr < end && is_json_ws(*ptr)) {
+        ++ptr;
+    }
+    return ptr;
+}
+
+/**
+ * Return true if a nested value starting with `first_char` is the container
+ * kind required by the next path component (`'{'` for an object key, `'['` for
+ * an array index).
+ *
+ * @param next_comp The next component in the subdoc path
+ * @param first_char The first non-whitespace byte of the current value
+ * @return true if `first_char` matches the container type expected by
+ *         `next_comp`
+ */
+static bool matches_next_component_type(const Path::Component& next_comp,
+                                        char first_char) noexcept {
+    if (next_comp.ptype == JSONSL_PATH_STRING) {
+        return first_char == '{';
+    }
+    if (next_comp.ptype == JSONSL_PATH_NUMERIC) {
+        return first_char == '[';
+    }
+    return false;
+}
+
+void Match::reset_match_results() {
+    status = JSONSL_ERROR_SUCCESS;
+    matchres = 0;
+    type = 0;
+    sflags = 0;
+    match_level = 0;
+    position = 0;
+    num_siblings = 0;
+    num_children = 0;
+    immediate_parent_found = 0;
+    unique_item_found = 0;
+    unique_item_position = 0;
+    value_removed = 0;
+    element_scanned = false;
+    loc_deepest.clear();
+    loc_key.clear();
+}
+
+Match::DirectMatch Match::record_missing_child(const char* container_begin,
+                                               const ArrayScanResult& scan_res,
+                                               size_t level,
+                                               uint32_t container_type,
+                                               bool is_final) {
+    status = JSONSL_ERROR_SUCCESS;
+    matchres = 0;
+    match_level = level;
+    loc_deepest.assign(container_begin, scan_res.length);
+    num_siblings = scan_res.num_elements;
+    type = container_type;
+    immediate_parent_found = is_final ? 1 : 0;
+    return DirectMatch::Done;
+}
+
+/**
+ * Complete a direct SIMD match once the starting pointer of the target JSON
+ * value (`val_begin`) has been located.
+ *
+ * @param val_begin Pointer to the first non-whitespace byte of the matched
+ *                  value
+ * @param buffer_end One past the end of the document buffer
+ * @param val_level The 1-based jsonsl nesting level of the matched value
+ * @param key Quoted object key (`"..."`) when the parent is a JSON object, or
+ *            `std::nullopt` when the value is the root or an array element
+ * @param member_pos 0-based position of the member/element within its parent
+ * @param jsn The jsonsl parser instance (for depth limits and fallback)
+ * @return `DirectMatch::Done` if the match was completed directly, or
+ *         `DirectMatch::Fallback` to fall back to jsonsl
+ */
+Match::DirectMatch Match::complete_direct_value(
+        const char* val_begin,
+        const char* buffer_end,
+        size_t val_level,
+        std::optional<std::string_view> key,
+        size_t member_pos,
+        jsonsl_t jsn) {
+    if (val_begin >= buffer_end) {
+        return DirectMatch::Fallback;
+    }
+    const size_t max_depth =
+            val_level < jsn->levels_max ? jsn->levels_max - val_level : 0;
+    const std::string_view rem{val_begin,
+                               static_cast<size_t>(buffer_end - val_begin)};
+    const char first = *val_begin;
+
+    if (ensure_unique.at != nullptr || match_value.at != nullptr) {
+        if (first != '[') {
+            return DirectMatch::Fallback;
+        }
+        const auto result = [&]() {
+            if (match_value.at != nullptr) {
+                return filter_array(rem,
+                                    {match_value.at, match_value.length},
+                                    remove_all_matches,
+                                    *filtered_buf,
+                                    max_depth);
+            }
+            return scan_array(
+                    rem, {ensure_unique.at, ensure_unique.length}, max_depth);
+        }();
+
+        status = JSONSL_ERROR_SUCCESS;
+        matchres = JSONSL_MATCH_COMPLETE;
+        type = JSONSL_T_LIST;
+        loc_deepest.at = val_begin;
+        match_level = val_level;
+        position = member_pos;
+        if (key.has_value()) {
+            loc_key.assign(key->data(), key->size());
+        } else {
+            loc_key.clear();
+        }
+
+        switch (result.status) {
+        case ArrayScanResult::Status::Success:
+            loc_deepest.length = result.length;
+            immediate_parent_found = 1;
+            num_children = result.num_elements;
+            value_removed = result.num_removed != 0;
+            return DirectMatch::Done;
+        case ArrayScanResult::Status::Found:
+            unique_item_found = 1;
+            unique_item_position = result.found_index;
+            return DirectMatch::Done;
+        case ArrayScanResult::Status::NonPrimitive:
+            matchres = JSONSL_MATCH_TYPE_MISMATCH;
+            return DirectMatch::Done;
+        case ArrayScanResult::Status::Malformed:
+        case ArrayScanResult::Status::Escaped:
+            status = JSONSL_ERROR_GENERIC;
+            return DirectMatch::Done;
+        case ArrayScanResult::Status::TooDeep:
+            status = JSONSL_ERROR_LEVELS_EXCEEDED;
+            return DirectMatch::Done;
+        }
+    }
+
+    size_t val_len = 0;
+    uint32_t val_type = 0;
+    int val_sflags = 0;
+    size_t val_children = 0;
+
+    if (first == '[' || first == '{') {
+        const auto scan = scan_container(rem, max_depth);
+        if (scan.status != ArrayScanResult::Status::Success) {
+            return DirectMatch::Fallback;
+        }
+        val_len = scan.length;
+        val_type = (first == '{') ? JSONSL_T_OBJECT : JSONSL_T_LIST;
+        val_children =
+                (first == '{') ? scan.num_elements * 2 : scan.num_elements;
+    } else if (first == '"') {
+        const size_t end_quote = find_string_end(rem);
+        if (end_quote == std::string_view::npos) {
+            return DirectMatch::Fallback;
+        }
+        // Like the jsonsl matcher (see skip_string()), only the end of the
+        // string is located: its contents aren't validated, as the
+        // document must be valid JSON
+        val_len = end_quote + 1;
+        val_type = JSONSL_T_STRING;
+    } else {
+        size_t idx = 0;
+        while (idx < rem.size()) {
+            const char ch = rem[idx];
+            if (ch == ',' || ch == '}' || ch == ']' || is_json_ws(ch)) {
+                break;
+            }
+            ++idx;
+        }
+        if (idx == 0 || idx == rem.size()) {
+            return DirectMatch::Fallback;
+        }
+        const auto special_flags = classify_special(rem.substr(0, idx));
+        if (!special_flags) {
+            return DirectMatch::Fallback;
+        }
+        val_type = JSONSL_T_SPECIAL;
+        val_sflags = *special_flags;
+        val_len = idx;
+    }
+
+    if (val_level == 1 && extra_options == Match::GET_FOLLOWING_SIBLINGS &&
+        skip_json_ws(val_begin + val_len, buffer_end) != buffer_end) {
+        return DirectMatch::Fallback;
+    }
+
+    // Verify the delimiter following a non-root object member value, and
+    // populate `num_siblings` if `GET_FOLLOWING_SIBLINGS` was requested.
+    if (key.has_value()) {
+        const char* const after = skip_json_ws(val_begin + val_len, buffer_end);
+        if (after >= buffer_end) {
+            return DirectMatch::Fallback;
+        }
+        if (*after == ',') {
+            if (extra_options == Match::GET_FOLLOWING_SIBLINGS) {
+                const char* const next_key =
+                        skip_json_ws(after + 1, buffer_end);
+                if (next_key >= buffer_end || *next_key != '"') {
+                    return DirectMatch::Fallback;
+                }
+                num_siblings = member_pos + 1;
+            }
+        } else if (*after == '}') {
+            if (extra_options == Match::GET_FOLLOWING_SIBLINGS) {
+                num_siblings = member_pos;
+            }
+        } else {
+            return DirectMatch::Fallback;
+        }
+    }
+
+    status = JSONSL_ERROR_SUCCESS;
+    matchres = JSONSL_MATCH_COMPLETE;
+    type = val_type;
+    sflags = val_sflags;
+    num_children = val_children;
+    loc_deepest.assign(val_begin, val_len);
+    match_level = val_level;
+    position = member_pos;
+    immediate_parent_found = 1;
+    if (key.has_value()) {
+        loc_key.assign(key->data(), key->size());
+    } else {
+        loc_key.clear();
+    }
+    return DirectMatch::Done;
+}
+
+/**
+ * Navigate the path directly using the SIMD structural scanners
+ * (`find_object_member`, `find_array_element`, `scan_array`, `scan_container`,
+ * and `find_string_end`) without running the byte-by-byte `jsonsl` state
+ * machine. Handles positive array indices, negative array indices (`[-1]`),
+ * and nested object keys in a single forward pass.
+ *
+ * Returns `DirectMatch::Fallback` (leaving the caller to fall back to
+ * `exec_match_simple` / `exec_match_negix`) if the path or document contains
+ * escape sequences in keys, type mismatches on non-leaf components, or
+ * malformed JSON tokens.
+ *
+ * @param value Document buffer pointer
+ * @param nvalue Document buffer length
+ * @param pth Parsed subdoc path
+ * @param jsn The jsonsl parser instance
+ * @return `DirectMatch::Done` if the match was fully resolved, or
+ *         `DirectMatch::Fallback` to fall back to jsonsl
+ */
+Match::DirectMatch Match::try_direct_match(const char* value,
+                                           size_t nvalue,
+                                           const Path* pth,
+                                           jsonsl_t jsn) {
+    if (!enable_direct_match || nvalue == 0 || pth->size() == 0 ||
+        get_last != 0) {
+        return DirectMatch::Fallback;
+    }
+
+    // The depth checks of the scanners only match the ones of jsonsl when
+    // the parser allows at least one level below the deepest path component
+    // (jsonsl reports LEVELS_EXCEEDED for some documents the scanners accept
+    // when levels_max == pth->size()). This is always the case with the
+    // public API, where levels_max is Limits::PARSER_DEPTH and a path has at
+    // most Limits::MAX_COMPONENTS components (including the root), but leave
+    // lower limits to jsonsl so that the results are identical regardless.
+    if (pth->size() >= jsn->levels_max) {
+        return DirectMatch::Fallback;
+    }
+
+    // The keys of the path are decoded (the path a\"b looks for the key
+    // a"b). A key written with escapes in the document is reported as
+    // Escaped by find_object_member() (and left to jsonsl), so a decoded
+    // key containing a backslash (only matched by a key written with \\)
+    // can never be found directly: skip the scans and fall back at once.
+    for (size_t idx = 1; idx < pth->size(); ++idx) {
+        const auto& comp = (*pth)[idx];
+        if (comp.ptype == JSONSL_PATH_STRING &&
+            std::memchr(comp.pstr, '\\', comp.len) != nullptr) {
+            return DirectMatch::Fallback;
+        }
+    }
+
+    const char* const buffer_end = value + nvalue;
+    const char* cur = skip_json_ws(value, buffer_end);
+    if (cur >= buffer_end || (*cur != '{' && *cur != '[')) {
+        return DirectMatch::Fallback;
+    }
+
+    reset_match_results();
+
+    if (pth->size() == 1) {
+        return complete_direct_value(cur, buffer_end, 1, std::nullopt, 0, jsn);
+    }
+
+    for (size_t level = 1; level < pth->size(); ++level) {
+        const auto& comp = (*pth)[level];
+        const bool is_final = (level + 1 == pth->size());
+        const size_t max_depth =
+                level < jsn->levels_max ? jsn->levels_max - level : 0;
+        const std::string_view rem{cur, static_cast<size_t>(buffer_end - cur)};
+
+        if (comp.ptype == JSONSL_PATH_STRING) {
+            if (*cur != '{') {
+                return DirectMatch::Fallback;
+            }
+            const auto res =
+                    find_object_member(rem, {comp.pstr, comp.len}, max_depth);
+            if (res.status == ArrayScanResult::Status::Success) {
+                if (pth->has_negix) {
+                    return DirectMatch::Fallback;
+                }
+                return record_missing_child(
+                        cur, res, level, JSONSL_T_OBJECT, is_final);
+            }
+            if (res.status != ArrayScanResult::Status::Found) {
+                return DirectMatch::Fallback;
+            }
+
+            const char* const key_begin = cur + res.element_offset;
+            const size_t key_len = comp.len + 2;
+            const char* const after_key =
+                    skip_json_ws(key_begin + key_len, buffer_end);
+            if (after_key >= buffer_end || *after_key != ':') {
+                return DirectMatch::Fallback;
+            }
+            const char* const val_begin =
+                    skip_json_ws(after_key + 1, buffer_end);
+            if (val_begin >= buffer_end) {
+                return DirectMatch::Fallback;
+            }
+
+            if (!is_final) {
+                if (!matches_next_component_type((*pth)[level + 1],
+                                                 *val_begin)) {
+                    return DirectMatch::Fallback;
+                }
+                cur = val_begin;
+                continue;
+            }
+
+            return complete_direct_value(val_begin,
+                                         buffer_end,
+                                         level + 1,
+                                         std::string_view{key_begin, key_len},
+                                         res.found_index,
+                                         jsn);
+        }
+
+        if (comp.ptype == JSONSL_PATH_NUMERIC) {
+            if (*cur != '[') {
+                return DirectMatch::Fallback;
+            }
+            if (!comp.is_neg) {
+                const auto index = static_cast<size_t>(comp.idx);
+                const auto res = find_array_element(rem, index, max_depth);
+                if (res.status == ArrayScanResult::Status::Success) {
+                    if (pth->has_negix) {
+                        return DirectMatch::Fallback;
+                    }
+                    return record_missing_child(
+                            cur, res, level, JSONSL_T_LIST, is_final);
+                }
+                if (res.status != ArrayScanResult::Status::Found ||
+                    res.element_length == 0) {
+                    return DirectMatch::Fallback;
+                }
+
+                const char* const elem_begin = cur + res.element_offset;
+                if (!is_final) {
+                    if (!matches_next_component_type((*pth)[level + 1],
+                                                     *elem_begin)) {
+                        return DirectMatch::Fallback;
+                    }
+                    cur = elem_begin;
+                    continue;
+                }
+
+                if (ensure_unique.at != nullptr || match_value.at != nullptr) {
+                    return complete_direct_value(elem_begin,
+                                                 buffer_end,
+                                                 level + 1,
+                                                 std::nullopt,
+                                                 index,
+                                                 jsn);
+                }
+
+                status = JSONSL_ERROR_SUCCESS;
+                matchres = JSONSL_MATCH_COMPLETE;
+                loc_deepest.assign(elem_begin, res.element_length);
+                match_level = level + 1;
+                position = index;
+                loc_key.clear();
+                immediate_parent_found = 1;
+                if (extra_options == Match::GET_FOLLOWING_SIBLINGS) {
+                    num_siblings = res.has_next ? index + 1 : index;
+                }
+                describe_scanned_element(jsn);
+                return DirectMatch::Done;
+            }
+
+            // Negative array index (`[-1]`): locate the last element with
+            // `scan_array`.
+            const auto res = scan_array(rem, {}, max_depth);
+            if (res.status != ArrayScanResult::Status::Success ||
+                res.num_elements == 0 || res.element_length == 0) {
+                return DirectMatch::Fallback;
+            }
+
+            const char* const elem_begin = cur + res.element_offset;
+            const size_t last_idx = res.num_elements - 1;
+            if (!is_final) {
+                if (!matches_next_component_type((*pth)[level + 1],
+                                                 *elem_begin)) {
+                    return DirectMatch::Fallback;
+                }
+                cur = elem_begin;
+                continue;
+            }
+
+            if (ensure_unique.at != nullptr || match_value.at != nullptr) {
+                if (*elem_begin != '[') {
+                    return DirectMatch::Fallback;
+                }
+                num_siblings = last_idx;
+                return complete_direct_value(elem_begin,
+                                             elem_begin + res.element_length,
+                                             level + 1,
+                                             std::nullopt,
+                                             last_idx,
+                                             jsn);
+            }
+
+            status = JSONSL_ERROR_SUCCESS;
+            matchres = JSONSL_MATCH_COMPLETE;
+            loc_deepest.assign(elem_begin, res.element_length);
+            match_level = level + 1;
+            immediate_parent_found = 1;
+            num_siblings = last_idx;
+            position = last_idx;
+            loc_key.clear();
+            describe_scanned_element(jsn);
+            return DirectMatch::Done;
+        }
+
+        return DirectMatch::Fallback;
+    }
+
+    return DirectMatch::Fallback;
 }
 
 int
@@ -975,6 +1565,10 @@ Match::exec_match_negix(const char *value, size_t nvalue, const Path *pth,
 int
 Match::exec_match(const char *value, size_t nvalue, const Path *pth, jsonsl_t jsn)
 {
+    if (try_direct_match(value, nvalue, pth, jsn) == DirectMatch::Done) {
+        return 0;
+    }
+    reset_match_results();
     if (!pth->has_negix) {
         return exec_match_simple(value, nvalue, pth, jsn);
     }

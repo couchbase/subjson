@@ -22,6 +22,8 @@
 #include <JSON_checker.h>
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
 #include <optional>
 #include <ostream>
 #include <random>
@@ -46,12 +48,22 @@ void randomValue(std::mt19937& gen, std::string& out, int depth) {
             "2E-3",       "true",    "false",     "null",
             R"("")",      R"("s")",  R"("a\"b")", R"("\\")",
             R"("]},[{")", R"("23")", "1234",      "9223372036854775807"};
+    // Strings with escape sequences, which the matchers skip without
+    // decoding them
+    static const std::vector<std::string_view> escapedStrings = {
+            R"("\u00e9")", R"("x\u0022\n\/")", R"("\uD83D\uDE00")"};
     const char* ws = gen() % 5 == 0 ? " " : "";
     switch (gen() % (depth > 2 ? 3 : 6)) {
     case 0:
     case 1:
-    case 2:
         out.append(primitives[gen() % primitives.size()]);
+        return;
+    case 2:
+        if (gen() % 4 == 0) {
+            out.append(escapedStrings[gen() % escapedStrings.size()]);
+        } else {
+            out.append(primitives[gen() % primitives.size()]);
+        }
         return;
     case 3:
     case 4: {
@@ -508,6 +520,249 @@ TEST(InvariantTest, ArrayRemoveValueMatchesReference) {
         }
     }
     EXPECT_LT(NumDocuments, compared);
+}
+
+/**
+ * Verify that `Match::exec_match()` with `try_direct_match()` enabled produces
+ * identical `Match` output fields to the `jsonsl`-only path across random
+ * documents, paths (positive/negative indices, existing/missing keys, escaped
+ * keys), search options (`GET_MATCH_ONLY`, `GET_FOLLOWING_SIBLINGS`,
+ * `ensure_unique`, `match_value`), depth limits, and malformed/trailing-data
+ * inputs.
+ */
+TEST(InvariantTest, DirectMatchMatchesJsonsl) {
+    uint32_t seed = 0xc0ffee;
+    if (const char* env_seed = std::getenv("SUBJSON_TEST_SEED")) {
+        seed = static_cast<uint32_t>(std::strtoul(env_seed, nullptr, 0));
+    }
+    int num_iterations = 2000;
+    if (const char* env_iters = std::getenv("SUBJSON_TEST_ITERS")) {
+        const std::string_view iters{env_iters};
+        std::from_chars(
+                iters.data(), iters.data() + iters.size(), num_iterations);
+    }
+    std::mt19937 gen(seed);
+
+    std::vector<std::string> testPaths = paths;
+    testPaths.insert(testPaths.end(),
+                     {R"(o.k\u0030)",
+                      R"(o.a\"b)",
+                      R"(k\u0030)",
+                      R"(k0)",
+                      R"(a\"b)",
+                      R"(a\\b)",
+                      R"(a\u0022b)",
+                      "[0]",
+                      "[-1]",
+                      "[0][-1]",
+                      "[-1][0]"});
+
+    enum class Mode {
+        MatchOnly,
+        FollowingSiblings,
+        EnsureUnique1,
+        EnsureUniqueStr,
+        RemoveFirst1,
+        RemoveAll1,
+    };
+    const std::vector<Mode> modes = {
+            Mode::MatchOnly,
+            Mode::FollowingSiblings,
+            Mode::EnsureUnique1,
+            Mode::EnsureUniqueStr,
+            Mode::RemoveFirst1,
+            Mode::RemoveAll1,
+    };
+
+    jsonsl_t jsn = Match::jsn_alloc();
+    for (int iteration = 0; iteration < num_iterations; ++iteration) {
+        std::string doc = randomDocument(gen);
+        // Occasionally inject escaped keys (looked up by the root level
+        // paths with escapes above), root arrays, leading/trailing
+        // whitespace, or trailing garbage after root
+        switch (iteration % 6) {
+        case 1:
+            doc = " [ " + doc + " , [1, 2, 3] , {\"k0\": 1} ] ";
+            break;
+        case 2:
+            doc.insert(1,
+                       R"("a\"b":42,"k\u0030":[1,2],"a\\b":7,"a\u0022b":8,)");
+            break;
+        case 3:
+            doc += " trailing";
+            break;
+        case 4:
+            if (doc.size() > 5) {
+                doc.resize(doc.size() - 2);
+            }
+            break;
+        default:
+            break;
+        }
+
+        const unsigned origLevelsMax = jsn->levels_max;
+
+        for (const auto& pathStr : testPaths) {
+            Subdoc::Path pth;
+            if (pth.parse(pathStr.data(), pathStr.size()) != 0) {
+                continue;
+            }
+            // In the public API, levels_max is always Limits::PARSER_DEPTH,
+            // which is more than the size of any path. Also test the depth
+            // limits around the size of the path (from one level below it
+            // to two levels above it), where try_direct_match() must defer
+            // to jsonsl when levels_max <= pth.size().
+            if (iteration % 5 == 0) {
+                const size_t limit =
+                        std::max(size_t{1}, pth.size() + (iteration % 4) - 1);
+                jsn->levels_max = static_cast<unsigned>(
+                        std::min(limit, size_t{origLevelsMax}));
+            } else {
+                jsn->levels_max = origLevelsMax;
+            }
+
+            for (const Mode mode : modes) {
+                auto configure = [&](Match& match, std::string& filtered) {
+                    match.clear();
+                    switch (mode) {
+                    case Mode::MatchOnly:
+                        match.extra_options = Match::GET_MATCH_ONLY;
+                        break;
+                    case Mode::FollowingSiblings:
+                        match.extra_options = Match::GET_FOLLOWING_SIBLINGS;
+                        break;
+                    case Mode::EnsureUnique1:
+                        match.ensure_unique = Subdoc::Loc("1", 1);
+                        break;
+                    case Mode::EnsureUniqueStr:
+                        match.ensure_unique = Subdoc::Loc(R"("s")", 3);
+                        break;
+                    case Mode::RemoveFirst1:
+                        match.match_value = Subdoc::Loc("1", 1);
+                        match.remove_all_matches = false;
+                        match.filtered_buf = &filtered;
+                        break;
+                    case Mode::RemoveAll1:
+                        match.match_value = Subdoc::Loc("1", 1);
+                        match.remove_all_matches = true;
+                        match.filtered_buf = &filtered;
+                        break;
+                    }
+                };
+
+                Match directMatch;
+                std::string directFiltered;
+                configure(directMatch, directFiltered);
+                directMatch.enable_direct_match = true;
+                const int rvDirect = directMatch.exec_match(
+                        doc.data(), doc.size(), &pth, jsn);
+
+                Match jsonslMatch;
+                std::string jsonslFiltered;
+                configure(jsonslMatch, jsonslFiltered);
+                jsonslMatch.enable_direct_match = false;
+                const int rvJsonsl = jsonslMatch.exec_match(
+                        doc.data(), doc.size(), &pth, jsn);
+
+                auto ctxMsg = [&]() {
+                    return "seed=" + std::to_string(seed) +
+                           " iter=" + std::to_string(iteration) +
+                           " levels_max=" + std::to_string(jsn->levels_max) +
+                           " mode=" + std::to_string(static_cast<int>(mode)) +
+                           " path=\"" + pathStr + "\"\ndoc=" + doc;
+                };
+
+                ASSERT_EQ(rvJsonsl, rvDirect) << ctxMsg();
+                ASSERT_EQ(jsonslMatch.status == JSONSL_ERROR_SUCCESS,
+                          directMatch.status == JSONSL_ERROR_SUCCESS)
+                        << "jsonsl status=" << jsonslMatch.status
+                        << " direct status=" << directMatch.status << "\n"
+                        << ctxMsg();
+                if (jsonslMatch.status != JSONSL_ERROR_SUCCESS) {
+                    ASSERT_EQ(jsonslMatch.status, directMatch.status)
+                            << "jsonsl status=" << jsonslMatch.status
+                            << " direct status=" << directMatch.status << "\n"
+                            << ctxMsg();
+                    continue;
+                }
+
+                ASSERT_EQ(jsonslMatch.matchres, directMatch.matchres)
+                        << ctxMsg();
+                if (jsonslMatch.matchres == JSONSL_MATCH_TYPE_MISMATCH) {
+                    continue;
+                }
+
+                ASSERT_EQ(jsonslMatch.unique_item_found,
+                          directMatch.unique_item_found)
+                        << ctxMsg();
+                if (jsonslMatch.unique_item_found) {
+                    ASSERT_EQ(jsonslMatch.type, directMatch.type) << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.unique_item_position,
+                              directMatch.unique_item_position)
+                            << ctxMsg();
+                    continue;
+                }
+
+                ASSERT_EQ(jsonslMatch.immediate_parent_found,
+                          directMatch.immediate_parent_found)
+                        << ctxMsg();
+
+                if (jsonslMatch.matchres == JSONSL_MATCH_COMPLETE) {
+                    ASSERT_EQ(jsonslMatch.type, directMatch.type) << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.sflags, directMatch.sflags)
+                            << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.match_level, directMatch.match_level)
+                            << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.position, directMatch.position)
+                            << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.num_siblings,
+                              directMatch.num_siblings)
+                            << ctxMsg();
+                    // `num_children` is only defined for containers (`LIST` and
+                    // `OBJECT`); for `JSONSL_T_SPECIAL`, `jsonsl` reuses
+                    // `state->nelem` internally for `JSONSL_NUMERIC_VALUE`.
+                    if (jsonslMatch.type == JSONSL_T_LIST ||
+                        jsonslMatch.type == JSONSL_T_OBJECT) {
+                        ASSERT_EQ(jsonslMatch.num_children,
+                                  directMatch.num_children)
+                                << ctxMsg();
+                    }
+                    ASSERT_EQ(jsonslMatch.value_removed,
+                              directMatch.value_removed)
+                            << ctxMsg();
+                    ASSERT_EQ(jsonslFiltered, directFiltered) << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.loc_deepest.to_view(),
+                              directMatch.loc_deepest.to_view())
+                            << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.loc_key.to_view(),
+                              directMatch.loc_key.to_view())
+                            << ctxMsg();
+                } else if (jsonslMatch.immediate_parent_found) {
+                    ASSERT_EQ(jsonslMatch.type, directMatch.type) << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.match_level, directMatch.match_level)
+                            << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.num_siblings,
+                              directMatch.num_siblings)
+                            << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.loc_deepest.to_view(),
+                              directMatch.loc_deepest.to_view())
+                            << ctxMsg();
+                } else {
+                    // Match not complete and immediate parent not found
+                    // (e.g. intermediate missing component for DICT_ADD_P /
+                    // MKDIR_P)
+                    ASSERT_EQ(jsonslMatch.type, directMatch.type) << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.match_level, directMatch.match_level)
+                            << ctxMsg();
+                    ASSERT_EQ(jsonslMatch.loc_deepest.to_view(),
+                              directMatch.loc_deepest.to_view())
+                            << ctxMsg();
+                }
+            }
+        }
+        jsn->levels_max = origLevelsMax;
+    }
+    Match::jsn_free(jsn);
 }
 
 } // namespace

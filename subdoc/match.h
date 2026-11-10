@@ -12,9 +12,13 @@
 
 #include "loc.h"
 #include "path.h"
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace Subdoc {
+
+struct ArrayScanResult;
 
 /** Structure describing a match for an item */
 class Match {
@@ -168,6 +172,14 @@ public:
     std::string* filtered_buf = nullptr;
 
     /**
+     * Request flag (enabled by default); when false, bypasses the direct SIMD
+     * path matcher (`try_direct_match()`) and forces the `jsonsl` matcher
+     * (`exec_match_simple()` / `exec_match_negix()`). Used by differential
+     * tests to verify that both matchers produce identical results.
+     */
+    bool enable_direct_match = true;
+
+    /**
      * Internal flag; set when the matched element (the last element in an
      * array for #get_last, or an element at a given index) was located with
      * the array scanner, in which case the details about the element (type,
@@ -193,6 +205,60 @@ public:
 private:
     inline int exec_match_simple(const char *value, size_t nvalue, const Path::CompInfo *jpr, jsonsl_t jsn);
     inline int exec_match_negix(const char *value, size_t nvalue, const Path *pth, jsonsl_t jsn);
+
+    /**
+     * Outcome of the direct SIMD path matcher (`try_direct_match()` and
+     * `complete_direct_value()`):
+     * - `Done`: the match (or a definitive error recorded in `#status` /
+     *   `#matchres`) has been fully resolved in this `Match` instance.
+     * - `Fallback`: the direct matcher could not handle the input (e.g. due to
+     *   escape sequences, type mismatches, or malformed tokens) and the caller
+     *   must fall back to `exec_match_simple()` / `exec_match_negix()`.
+     */
+    enum class DirectMatch { Done, Fallback };
+
+    /**
+     * Reset all output fields of the match before starting a new search, while
+     * preserving caller-specified request options (`get_last`, `extra_options`,
+     * `ensure_unique`, `match_value`, `remove_all_matches`, `filtered_buf`).
+     */
+    void reset_match_results();
+
+    /**
+     * Record a missing object member or out-of-bounds array index by saving the
+     * enclosing container as the deepest existing parent (for DICT_ADD /
+     * MKDIR_P / ENOENT), and return `DirectMatch::Done`.
+     */
+    DirectMatch record_missing_child(const char* container_begin,
+                                     const ArrayScanResult& scan_res,
+                                     size_t level,
+                                     uint32_t container_type,
+                                     bool is_final);
+
+    /**
+     * Attempt to resolve the path directly using the SIMD structural scanners
+     * without invoking the byte-by-byte `jsonsl` state machine.
+     */
+    DirectMatch try_direct_match(const char* value,
+                                 size_t nvalue,
+                                 const Path* pth,
+                                 jsonsl_t jsn);
+
+    /**
+     * Populate the match output fields once `try_direct_match()` has located
+     * the starting byte of the target JSON value (`val_begin`).
+     */
+    DirectMatch complete_direct_value(const char* val_begin,
+                                      const char* buffer_end,
+                                      size_t val_level,
+                                      std::optional<std::string_view> key,
+                                      size_t member_pos,
+                                      jsonsl_t jsn);
+
+    /**
+     * Fill in the type, flags, and child count of an array element located via
+     * the SIMD scanner (`#loc_deepest`).
+     */
     void describe_scanned_element(jsonsl_t jsn);
 };
 } // namespace Subdoc

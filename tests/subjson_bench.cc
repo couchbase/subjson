@@ -423,6 +423,82 @@ void DictUpsertFirstKey(benchmark::State& state) {
     runOp(state, doc, Command::DICT_UPSERT, "obj.key-number-0", "1");
 }
 
+/** Search for the last element in an array with ARRAY_INDEX_OF */
+void ArrayIndexOfLast(benchmark::State& state) {
+    const auto doc = makeDocument(state.range(0), Elements::Primitives);
+    runOp(state, doc.json, Command::ARRAY_INDEX_OF, "arr", doc.last);
+}
+
+/**
+ * Build a nested document with `depth` levels of objects, each containing a
+ * few sibling fields before the child object on the path.
+ */
+std::pair<std::string, std::string> makeNestedDocument(size_t depth) {
+    std::string doc;
+    std::string path;
+    for (size_t level = 0; level < depth; ++level) {
+        if (level > 0) {
+            path.append(".");
+        }
+        const std::string key = "lvl" + std::to_string(level);
+        path.append(key);
+        doc.append(
+                R"({"ignore_num":12345,"ignore_str":"some text","ignore_arr":[1,2,3],")");
+        doc.append(key);
+        doc.append("\":");
+    }
+    path.append(".target");
+    doc.append(R"({"ignore_a":true,"target":42,"ignore_b":null})");
+    doc.append(depth, '}');
+    return {doc, path};
+}
+
+/** Navigate a multi-level nested object path (GET) */
+void NestedObjectGet(benchmark::State& state) {
+    const auto [doc, path] =
+            makeNestedDocument(static_cast<size_t>(state.range(0)));
+    runOp(state, doc, Command::GET, path, {});
+}
+
+/** Navigate a multi-level nested object path and replace the leaf primitive */
+void NestedObjectReplace(benchmark::State& state) {
+    const auto [doc, path] =
+            makeNestedDocument(static_cast<size_t>(state.range(0)));
+    runOp(state, doc, Command::REPLACE, path, "99");
+}
+
+/** Navigate a path with multiple negative array indices ("[-1]") */
+void NestedNegativeIndexGet(benchmark::State& state) {
+    const std::string doc =
+            R"({"groups":[{"items":[1,2,3]},{"items":[{"id":10},{"id":20},{"id":30}]}]})";
+    runOp(state, doc, Command::GET, "groups[-1].items[-1].id", {});
+}
+
+/** Navigate a path with multiple negative array indices and replace the leaf */
+void NestedNegativeIndexReplace(benchmark::State& state) {
+    const std::string doc =
+            R"({"groups":[{"items":[1,2,3]},{"items":[{"id":10},{"id":20},{"id":30}]}]})";
+    runOp(state, doc, Command::REPLACE, "groups[-1].items[-1].id", "40");
+}
+
+/** Small-document counter increment on a nested path */
+void SmallDocCounter(benchmark::State& state) {
+    const std::string doc =
+            R"({"user":"alice","profile":{"name":"Alice","age":30},"stats":{"logins":100,"views":250}})";
+    runOp(state, doc, Command::COUNTER, "stats.logins", "1");
+}
+
+/** Small-document mkdir_p (DICT_ADD_P) creating missing intermediate objects */
+void SmallDocDictAddP(benchmark::State& state) {
+    const std::string doc =
+            R"({"user":"alice","profile":{"name":"Alice","age":30}})";
+    runOp(state,
+          doc,
+          Command::DICT_ADD_P,
+          "profile.settings.notifications.email",
+          "true");
+}
+
 } // namespace
 
 #define SUBJSON_BENCHMARK(name) \
@@ -442,6 +518,7 @@ SUBJSON_BENCHMARK(ArrayGetCount);
 SUBJSON_BENCHMARK(ArrayGetLast);
 SUBJSON_BENCHMARK(ArrayReplaceLast);
 SUBJSON_BENCHMARK(ArrayRemoveLast);
+SUBJSON_BENCHMARK(ArrayIndexOfLast);
 SUBJSON_BENCHMARK(GetAfterArrayOfPrimitives);
 SUBJSON_BENCHMARK(GetAfterArrayOfObjects);
 SUBJSON_BENCHMARK(ArrayGetFieldOfLast);
@@ -459,5 +536,12 @@ SUBJSON_BENCHMARK(DictAddNewKeyObjectValues);
 SUBJSON_BENCHMARK(DictUpsertLastKey);
 SUBJSON_BENCHMARK(DictUpsertFirstKey);
 SUBJSON_BENCHMARK(DictUpsertLargeValue);
+
+BENCHMARK(NestedObjectGet)->Arg(1)->Arg(4)->Arg(8)->Arg(16);
+BENCHMARK(NestedObjectReplace)->Arg(1)->Arg(4)->Arg(8)->Arg(16);
+BENCHMARK(NestedNegativeIndexGet);
+BENCHMARK(NestedNegativeIndexReplace);
+BENCHMARK(SmallDocCounter);
+BENCHMARK(SmallDocDictAddP);
 
 BENCHMARK_MAIN();
