@@ -182,13 +182,17 @@ TEST_F(PathTests, testArrayIndexOverflow) {
     Path ss;
 
     // An index of exactly LONG_MAX must still be accepted: it's the
-    // largest value that survives add_array_index()'s size_t -> long
-    // narrowing without changing sign.
+    // largest index from_chars() accepts into the long taken by
+    // add_array_index().
     auto ok = std::to_string(std::numeric_limits<long>::max());
     std::string pth = "arr[" + ok + "]";
     ASSERT_EQ(0, ss.parse(pth)) << pth;
+    ASSERT_EQ(3UL, ss.size());
+    EXPECT_EQ(static_cast<unsigned long>(std::numeric_limits<long>::max()),
+              ss.components_s[2].idx);
+    EXPECT_FALSE(ss.components_s[2].is_neg);
 
-    // One past LONG_MAX must be rejected, not silently narrowed.
+    // One past LONG_MAX is out of range for a long and must be rejected.
     ss.clear();
     auto toobig =
             static_cast<unsigned long long>(std::numeric_limits<long>::max()) +
@@ -196,12 +200,42 @@ TEST_F(PathTests, testArrayIndexOverflow) {
     pth = "arr[" + std::to_string(toobig) + "]";
     ASSERT_NE(0, ss.parse(pth)) << pth;
 
-    // The specific collision this guards against: an index that
-    // narrows to exactly -1 must not be silently reinterpreted as
+    // 2^64 - 1 is -1 when truncated to a 64-bit long. It must be
+    // rejected as out of range, not reinterpreted as
     // add_array_index()'s "last element" sentinel.
     ss.clear();
     pth = "arr[18446744073709551615]";
     ASSERT_NE(0, ss.parse(pth)) << pth;
+
+    // 2^61 * 10 wraps around to 2^62 in a 64-bit size_t, which is
+    // larger than 2^61 (so a "result got smaller" check misses it)
+    // and fits in a long. It must be rejected rather than parsed as
+    // index 2^62.
+    ss.clear();
+    pth = "arr[23058430092136939520]";
+    ASSERT_NE(0, ss.parse(pth)) << pth;
+}
+
+TEST_F(PathTests, testArrayIndexSyntax) {
+    // An array index may only consist of decimal digits (or be "-1").
+    // These are accepted by other number parsers (strtol() and friends
+    // skip leading whitespace and accept a '+' sign), but from_chars()
+    // must reject them: either it fails to parse, or it doesn't consume
+    // the whole index. An empty index, and an index starting with '-'
+    // other than "-1", are rejected before from_chars() is called (which
+    // would accept a '-' sign).
+    for (const std::string index :
+         {"+1", "1.5", " 1", "1 ", "0x1", "1e3", "", "-0", "--1", "-01"}) {
+        Path ss;
+        const std::string pth = "arr[" + index + "]";
+        EXPECT_EQ(JSONSL_ERROR_INVALID_NUMBER, ss.parse(pth)) << pth;
+    }
+
+    // Leading zeros are accepted (the index is still decimal)
+    Path ss;
+    ASSERT_EQ(0, ss.parse("arr[01]"));
+    ASSERT_EQ(3UL, ss.size());
+    EXPECT_EQ(1UL, ss.components_s[2].idx);
 }
 
 TEST_F(PathTests, testInvalidSequence) {

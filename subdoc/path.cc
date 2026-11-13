@@ -10,7 +10,7 @@
 
 #define INCLUDE_JSONSL_SRC
 #include "path.h"
-#include <limits>
+#include <charconv>
 
 using namespace Subdoc;
 
@@ -37,13 +37,24 @@ Path::convert_escaped(const char *src, size_t& len)
     return s.c_str();
 }
 
-/* Adds a numeric component */
+/**
+ * Add an array index component (the contents of the brackets). Examples
+ * (component -> index):
+ *
+ *     0                      0
+ *     01                     1
+ *     -1                     the last element
+ *     9223372036854775807    9223372036854775807 (LONG_MAX on 64 bit)
+ *     -2, +1, 1.5            invalid
+ *     9223372036854775808    invalid (out of range)
+ *
+ * @param component The index as written in the path
+ * @param len The length of the index
+ * @return 0 on success, or the error (JSONSL_ERROR_xxx)
+ */
 int
 Path::add_num_component(const char *component, size_t len)
 {
-    unsigned ii;
-    size_t numval = 0;
-
     if (len == 0) {
         return JSONSL_ERROR_INVALID_NUMBER;
     }
@@ -55,31 +66,19 @@ Path::add_num_component(const char *component, size_t len)
         return add_array_index(-1);
     }
 
-    for (ii = 0; ii < len; ii++) {
-        const char *c = &component[ii];
-        if (*c < 0x30 || *c > 0x39) {
-            return JSONSL_ERROR_INVALID_NUMBER;
-        }
-        size_t tmpval = numval;
-        tmpval *= 10;
-        tmpval += *c - 0x30;
-
-        /* check for overflow */
-        if (tmpval < numval) {
-            return JSONSL_ERROR_INVALID_NUMBER;
-        }
-        numval = tmpval;
-    }
-
     // add_array_index() takes a signed 'long' and reserves -1 as a
-    // sentinel for "last element". Reject any index that wouldn't
-    // survive that narrowing conversion without changing sign (and
-    // thus risk colliding with the sentinel), rather than silently
-    // reinterpreting a huge index as "last element".
-    if (numval > static_cast<size_t>(std::numeric_limits<long>::max())) {
+    // sentinel for "last element". Parsing directly into a long makes
+    // from_chars() reject any index larger than LONG_MAX (rather than
+    // wrapping around or being narrowed into the sentinel). A leading
+    // '-' was handled above, so only digits are accepted here, and
+    // all of them must be consumed.
+    long numval = 0;
+    const auto* end = component + len;
+    auto [ptr, ec] = std::from_chars(component, end, numval);
+    if (ec != std::errc() || ptr != end) {
         return JSONSL_ERROR_INVALID_NUMBER;
     }
-    return add_array_index(static_cast<long>(numval));
+    return add_array_index(numval);
 }
 
 /**
