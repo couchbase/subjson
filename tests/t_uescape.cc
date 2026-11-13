@@ -135,4 +135,16 @@ TEST_F(UescapeTests, testMultiByteUtf8AndEdgeCases) {
     rv = UescapeConverter::convert(R"(a\nb\u0041c\)", out);
     ASSERT_TRUE(rv);
     EXPECT_EQ("a\\nbAc\\", out);
+
+    // An escaped backslash followed by "u" isn't a \u escape
+    out.clear();
+    rv = UescapeConverter::convert(R"(a\\u0041)", out);
+    ASSERT_TRUE(rv);
+    EXPECT_EQ(R"(a\\u0041)", out);
+
+    // ... but a \u escape following an escaped backslash is
+    out.clear();
+    rv = UescapeConverter::convert(R"(a\\\u0041)", out);
+    ASSERT_TRUE(rv);
+    EXPECT_EQ(R"(a\\A)", out);
 }

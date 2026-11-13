@@ -1299,6 +1299,38 @@ TEST_F(OpTests, testEscapedJson) {
     getAssignNewDoc(doc);
 
     ASSERT_EQ(Error::PATH_EINVAL, runOp(Command::GET, R"("missing.quote)"));
+
+    // A key with an escaped backslash followed by "u" (not a \u escape)
+    doc = R"({"a\\u0041":1,"a\\A":2})";
+    op.set_doc(doc);
+    rv = runOp(Command::GET, R"(a\\u0041)");
+    ASSERT_EQ(Error::SUCCESS, rv);
+    ASSERT_EQ("1", Util::match_match(op.match()));
+    // ... and the two keys are kept apart
+    rv = runOp(Command::GET, R"(a\\A)");
+    ASSERT_EQ(Error::SUCCESS, rv);
+    ASSERT_EQ("2", Util::match_match(op.match()));
+    // ... also when the key is modified or removed
+    rv = runOp(Command::DICT_UPSERT, R"(a\\u0041)", "3");
+    ASSERT_EQ(Error::SUCCESS, rv);
+    getAssignNewDoc(doc);
+    ASSERT_EQ(R"({"a\\u0041":3,"a\\A":2})", doc);
+    rv = runOp(Command::REMOVE, R"(a\\u0041)");
+    ASSERT_EQ(Error::SUCCESS, rv);
+    getAssignNewDoc(doc);
+    ASSERT_EQ(R"({"a\\A":2})", doc);
+
+    // Decoding the "u006e" following an escaped backslash as a \u escape
+    // turned the key \\u006e into \n (backslash, n), which the path \n
+    // then found instead of the key \n
+    doc = R"({"\\u006e":1})";
+    op.set_doc(doc);
+    ASSERT_EQ(Error::PATH_ENOENT, runOp(Command::GET, R"(\n)"));
+    doc = R"({"\\u006e":1,"\n":2})";
+    op.set_doc(doc);
+    rv = runOp(Command::GET, R"(\n)");
+    ASSERT_EQ(Error::SUCCESS, rv);
+    ASSERT_EQ("2", Util::match_match(op.match()));
 }
 
 // A key which is a single backtick can be found and written

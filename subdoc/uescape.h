@@ -94,6 +94,13 @@ UescapeConverter::convert()
             return Status::INVALID_SURROGATE;
         } else {
             m_out += m_inbuf[ii];
+            if (m_inbuf[ii] == '\\' && ii + 1 < m_inlen) {
+                // Copy the escaped character as well, so that the 'u' of
+                // an escaped backslash followed by "u" (\\u) isn't taken
+                // as the start of a \u escape
+                ++ii;
+                m_out += m_inbuf[ii];
+            }
         }
     }
     if (last_codepoint) {
