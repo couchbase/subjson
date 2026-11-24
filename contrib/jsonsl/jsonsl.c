@@ -176,13 +176,13 @@ static int jsonsl__str_fastparse(const jsonsl_uchar_t** bytes_p,
     const jsonsl_uchar_t *bytes = *bytes_p;
 #if defined(JSONSL_STR_NEON) || defined(JSONSL_STR_SSE2)
     /* Look at 16 characters at a time for a character which isn't simple
-     * (see String_No_Passthrough): a control character below 0x14, a quote
+     * (see String_No_Passthrough): a control character (below 0x20), a quote
      * or a backslash. The rest is handled by the loop below. */
     while (end - bytes >= 16) {
 #if defined(JSONSL_STR_NEON)
         const uint8x16_t chars = vld1q_u8(bytes);
         const uint8x16_t stop =
-                vorrq_u8(vcltq_u8(chars, vdupq_n_u8(0x14)),
+                vorrq_u8(vcltq_u8(chars, vdupq_n_u8(0x20)),
                          vorrq_u8(vceqq_u8(chars, vdupq_n_u8('"')),
                                   vceqq_u8(chars, vdupq_n_u8('\\'))));
         /* 4 bits per character */
@@ -201,9 +201,9 @@ static int jsonsl__str_fastparse(const jsonsl_uchar_t** bytes_p,
         }
 #else
         const __m128i chars = _mm_loadu_si128((const __m128i*)bytes);
-        /* Unsigned chars < 0x14: min(chars, 0x13) == chars */
+        /* Unsigned chars < 0x20: min(chars, 0x1f) == chars */
         const __m128i stop = _mm_or_si128(
-                _mm_cmpeq_epi8(_mm_min_epu8(chars, _mm_set1_epi8(0x13)), chars),
+                _mm_cmpeq_epi8(_mm_min_epu8(chars, _mm_set1_epi8(0x1f)), chars),
                 _mm_or_si128(_mm_cmpeq_epi8(chars, _mm_set1_epi8('"')),
                              _mm_cmpeq_epi8(chars, _mm_set1_epi8('\\'))));
         const int mask = _mm_movemask_epi8(stop);
@@ -1727,7 +1727,19 @@ static const int String_No_Passthrough[0x100] = {
         /* 0x11 */ 1 /* <DC1> */, /* 0x11 */
         /* 0x12 */ 1 /* <DC2> */, /* 0x12 */
         /* 0x13 */ 1 /* <DC3> */, /* 0x13 */
-        /* 0x14 */ 0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 0x21 */
+        /* 0x14 */ 1 /* <DC4> */, /* 0x14 */
+        /* 0x15 */ 1 /* <NAK> */, /* 0x15 */
+        /* 0x16 */ 1 /* <SYN> */, /* 0x16 */
+        /* 0x17 */ 1 /* <ETB> */, /* 0x17 */
+        /* 0x18 */ 1 /* <CAN> */, /* 0x18 */
+        /* 0x19 */ 1 /* <EM> */, /* 0x19 */
+        /* 0x1a */ 1 /* <SUB> */, /* 0x1a */
+        /* 0x1b */ 1 /* <ESC> */, /* 0x1b */
+        /* 0x1c */ 1 /* <FS> */, /* 0x1c */
+        /* 0x1d */ 1 /* <GS> */, /* 0x1d */
+        /* 0x1e */ 1 /* <RS> */, /* 0x1e */
+        /* 0x1f */ 1 /* <US> */, /* 0x1f */
+        /* 0x20 */ 0,0, /* 0x21 */
         /* 0x22 */ 1 /* <"> */, /* 0x22 */
         /* 0x23 */ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 0x42 */
         /* 0x43 */ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* 0x5b */

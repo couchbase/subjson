@@ -126,3 +126,24 @@ TEST_F(ValidateTest, testErrorsAndErrstr) {
                  Validator::errstr(Validator::ENOTPRIMITIVE));
     EXPECT_STREQ("UNKNOWN", Validator::errstr(999));
 }
+
+TEST_F(ValidateTest, testControlCharactersInStrings) {
+    // All control characters (0x00-0x1f) must be escaped in strings. Use
+    // both a short string and one long enough for the SIMD string scan,
+    // with the control character in its first 16-byte block.
+    for (int ch = 0; ch < 0x20; ++ch) {
+        for (const size_t padding : {size_t{0}, size_t{40}}) {
+            std::string txt = R"(["a)";
+            txt.push_back(static_cast<char>(ch));
+            txt.append(padding, 'b');
+            txt.append(R"("])");
+            EXPECT_EQ(JSONSL_ERROR_WEIRD_WHITESPACE,
+                      Validator::validate(txt, nullptr))
+                    << "character 0x" << std::hex << ch << " padding "
+                    << std::dec << padding;
+        }
+    }
+    // The first characters which don't need to be escaped
+    EXPECT_EQ(0, Validator::validate(R"(["a b"])", nullptr));
+    EXPECT_EQ(0, Validator::validate("[\"a\x7f\"]", nullptr));
+}
