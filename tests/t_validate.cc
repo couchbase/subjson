@@ -225,6 +225,30 @@ TEST_F(ValidateTest, testMissingCommaAfterPrimitive) {
                       "1 [2], 3", nullptr, -1, Validator::PARENT_ARRAY));
 }
 
+TEST_F(ValidateTest, testMissingCommaBeforeString) {
+    // A string directly following another value (without a comma) must be
+    // rejected
+    for (const std::string_view txt : {R"(["a" "b"])",
+                                       R"([1 "b"])",
+                                       R"([true "b"])",
+                                       R"([null "b"])",
+                                       R"([[] "b"])",
+                                       R"([{} "b"])",
+                                       R"([{"a":1} "b"])",
+                                       R"([["a" "b"]])"}) {
+        EXPECT_EQ(JSONSL_ERROR_CANT_INSERT,
+                  Validator::validate(txt.data(), txt.size(), nullptr))
+                << txt;
+    }
+    EXPECT_EQ(0, Validator::validate(R"(["a", "b", [], "c"])", nullptr));
+    EXPECT_EQ(0,
+              Validator::validate(
+                      R"("a", "b")", nullptr, -1, Validator::PARENT_ARRAY));
+    EXPECT_EQ(JSONSL_ERROR_CANT_INSERT,
+              Validator::validate(
+                      R"("a" "b")", nullptr, -1, Validator::PARENT_ARRAY));
+}
+
 TEST_F(ValidateTest, testRootMustBeSingleContainer) {
     // Without a parent the value must be a single container, whether or not
     // it's followed by whitespace
