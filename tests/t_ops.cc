@@ -1064,6 +1064,88 @@ TEST_F(OpTests, testRootOps) {
     ASSERT_EQ(Error::VALUE_CANTINSERT, rv);
 }
 
+// A document may be a single primitive or string (RFC 8259), with or without
+// whitespace around it
+TEST_F(OpTests, testPrimitiveDocument) {
+    for (const std::string value :
+         {"123", "-5", "1.5", "1e3", "true", "false", "null", R"("x")"}) {
+        for (const std::string& doc :
+             {value, value + " ", " " + value, "\n" + value + "\t "}) {
+            op.set_doc(doc);
+            ASSERT_ERROK(runOp(Command::GET, ""));
+            EXPECT_EQ(value, returnedMatch()) << doc;
+            ASSERT_ERROK(runOp(Command::EXISTS, ""));
+
+            EXPECT_EQ(Error::PATH_MISMATCH, runOp(Command::GET, "a")) << doc;
+            EXPECT_EQ(Error::PATH_MISMATCH, runOp(Command::GET, "[0]")) << doc;
+            EXPECT_EQ(Error::PATH_MISMATCH, runOp(Command::GET_COUNT, ""))
+                    << doc;
+            EXPECT_EQ(Error::PATH_MISMATCH,
+                      runOp(Command::DICT_UPSERT, "a", "1"))
+                    << doc;
+            EXPECT_EQ(Error::PATH_MISMATCH,
+                      runOp(Command::ARRAY_APPEND, "", "1"))
+                    << doc;
+            EXPECT_EQ(Error::PATH_MISMATCH,
+                      runOp(Command::ARRAY_PREPEND, "", "1"))
+                    << doc;
+        }
+    }
+
+    // getNewDoc() validates the document as a container
+    const auto newDoc = [this]() {
+        std::string ret;
+        for (const auto& segment : res.newdoc()) {
+            ret.append(segment.at, segment.length);
+        }
+        return ret;
+    };
+
+    std::string doc = "123";
+    op.set_doc(doc);
+    ASSERT_ERROK(runOp(Command::COUNTER, "", "1"));
+    EXPECT_EQ("124", returnedMatch());
+    EXPECT_EQ("124", newDoc());
+
+    doc = "-5 ";
+    op.set_doc(doc);
+    ASSERT_ERROK(runOp(Command::COUNTER, "", "-1"));
+    EXPECT_EQ("-6", returnedMatch());
+    EXPECT_EQ("-6 ", newDoc());
+
+    doc = "true";
+    op.set_doc(doc);
+    EXPECT_EQ(Error::PATH_MISMATCH, runOp(Command::COUNTER, "", "1"));
+
+    // Truncated or invalid primitives
+    for (const std::string invalid :
+         {"tru", "nul", "-", "1.", "1e", "nonjson"}) {
+        doc = invalid;
+        op.set_doc(doc);
+        EXPECT_EQ(Error::DOC_NOTJSON, runOp(Command::GET, "")) << invalid;
+        EXPECT_EQ(Error::DOC_NOTJSON, runOp(Command::ARRAY_APPEND, "", "1"))
+                << invalid;
+    }
+
+    // Unterminated strings at the root
+    for (const std::string invalid :
+         {R"("abc)", R"("abc\)", R"(")", R"("abc\")"}) {
+        doc = invalid;
+        op.set_doc(doc);
+        EXPECT_EQ(Error::DOC_NOTJSON, runOp(Command::GET, "")) << invalid;
+        EXPECT_EQ(Error::DOC_NOTJSON, runOp(Command::EXISTS, "")) << invalid;
+    }
+
+    // A document with whitespace only isn't JSON (and wrapping it in an
+    // array to validate it would produce an empty array)
+    for (const std::string invalid : {" ", "   ", "\n\t "}) {
+        doc = invalid;
+        op.set_doc(doc);
+        EXPECT_EQ(Error::DOC_NOTJSON, runOp(Command::ARRAY_APPEND, "", "1"))
+                << invalid;
+    }
+}
+
 TEST_F(OpTests, testMismatch) {
     std::string doc = "{}";
     op.set_doc(doc);

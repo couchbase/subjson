@@ -644,10 +644,12 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
         INCR_GENERIC(CUR_CHAR);
 
         if (CUR_CHAR == '"') {
-            /* A string in an array must be the first value, or follow a
-             * comma (object keys and values are checked with expecting).
-             * The closing quote of a string jumps to GT_QUOTE directly. */
-            if (state_type == JSONSL_T_LIST && !jsn->can_insert) {
+            /* A string in an array (or at the root) must be the first
+             * value, or follow a comma (object keys and values are checked
+             * with expecting). The closing quote of a string jumps to
+             * GT_QUOTE directly. */
+            if ((state_type == JSONSL_T_LIST || state_type == JSONSL_T_ROOT) &&
+                !jsn->can_insert) {
                 INVOKE_ERROR(CANT_INSERT);
             }
             GT_QUOTE:
@@ -692,6 +694,8 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
                 CONTINUE_NEXT_CHAR();
 
             case JSONSL_T_LIST:
+            case JSONSL_T_ROOT:
+                /* A string is a valid root value, like a number or literal */
                 state->nelem++;
                 STACK_PUSH;
                 state->type = JSONSL_T_STRING;

@@ -503,6 +503,20 @@ Operation::do_container_size()
     return Error::SUCCESS;
 }
 
+/**
+ * Append the value to the root of the document (ARRAY_APPEND with an empty
+ * path), which must be an array. Rather than parsing the document, the
+ * value is inserted before the closing bracket at the end of it. Examples
+ * (document -> result):
+ *
+ *     [1]        SUCCESS
+ *     {}         PATH_MISMATCH (an object)
+ *     123, "x"   PATH_MISMATCH (a primitive or a string)
+ *     [1         DOC_NOTJSON
+ *     " "        DOC_NOTJSON (whitespace only)
+ *
+ * @return The status of the operation
+ */
 Error
 Operation::do_empty_append()
 {
@@ -519,14 +533,27 @@ Operation::do_empty_append()
     for (; a_end != m_doc.at && is_json_ws(*a_end); --a_end) {
     }
 
+    if (is_json_ws(*a_end)) {
+        // The document is whitespace only (which the validation below
+        // would accept, as it's wrapped in an array)
+        return Error::DOC_NOTJSON;
+    }
+
     if (a_end == m_doc.at || *a_end != ']') {
-        switch (*a_end) {
-        case ']':
-        case '}':
+        if (*a_end == ']' || *a_end == '}') {
             return Error::PATH_MISMATCH;
-        default:
-            return Error::DOC_NOTJSON;
         }
+        if (Validator::validate(m_doc,
+                                m_jsn,
+                                -1,
+                                Validator::PARENT_ARRAY |
+                                        Validator::VALUE_SINGLE |
+                                        Validator::VALUE_PRIMITIVE) ==
+            JSONSL_ERROR_SUCCESS) {
+            // The root value is a primitive (or a string)
+            return Error::PATH_MISMATCH;
+        }
+        return Error::DOC_NOTJSON;
     }
 
     // Find last comma, element, or beginning of the array.

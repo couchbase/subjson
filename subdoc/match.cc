@@ -720,6 +720,18 @@ int Match::exec_match_simple(const char* value,
 
     prepare_parser(jsn, ctx);
     jsonsl_feed(jsn, value, nvalue);
+    if (status == JSONSL_ERROR_SUCCESS && !jsn->stopfl && jsn->level == 1) {
+        if (jsn->stack[1].type == JSONSL_T_SPECIAL) {
+            // jsonsl ends (pops) a number, true, false or null when it sees
+            // the character following it. When the document is just such a
+            // value there's no such character, so supply one to end it.
+            jsonsl_feed(jsn, " ", 1);
+        } else if (jsn->stack[1].type == JSONSL_T_STRING) {
+            // A string is ended (popped) by its closing quote, so a string
+            // at the root which hasn't ended is unterminated
+            status = JSONSL_ERROR_GENERIC;
+        }
+    }
     jsonsl_reset(jsn);
 
     if (status == JSONSL_ERROR_SUCCESS && element_scanned) {
@@ -1017,11 +1029,9 @@ validate_callback(jsonsl_t jsn, jsonsl_action_t action,
         // Root element
         ctx->rootcount++;
         if (ctx->type == Validator::PARENT_NONE &&
-            action == JSONSL_ACTION_PUSH && state->type == JSONSL_T_SPECIAL) {
-            // A value without a parent must be a container (jsonsl rejects
-            // strings at the root with the same error). This used to be
-            // caught only when nothing followed the primitive, as jsonsl
-            // doesn't end (pop) it without a following character.
+            action == JSONSL_ACTION_PUSH && !JSONSL_STATE_IS_CONTAINER(state)) {
+            // A value without a parent must be a container. jsonsl accepts
+            // a primitive (or a string) at the root, as it's valid JSON.
             ctx->err = JSONSL_ERROR_STRING_OUTSIDE_CONTAINER;
             jsonsl_stop(jsn);
         }
