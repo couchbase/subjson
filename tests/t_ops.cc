@@ -1517,6 +1517,22 @@ TEST_F(OpTests, testGetCount) {
     ASSERT_EQ("2", returnedMatch());
 }
 
+// GET_COUNT is a lookup and must not report any new document (it used
+// to report one segment which was never set, so a Result reused from a
+// mutation returned a segment pointing into the previous document)
+TEST_F(OpTests, testGetCountReturnsNoNewDoc) {
+    const std::string mutated = R"({"a":1,"b":[1,2,3]})";
+    op.set_doc(mutated);
+    ASSERT_ERROK(runOp(Command::DICT_UPSERT, "a", "2"));
+    ASSERT_NE(0U, res.newdoc().size());
+
+    const std::string doc = R"({"x":[1,2]})";
+    op.set_doc(doc);
+    ASSERT_ERROK(runOp(Command::GET_COUNT, "x"));
+    EXPECT_EQ("2", returnedMatch());
+    EXPECT_EQ(0U, res.newdoc().size());
+}
+
 // GET_COUNT through a path with a negative index
 TEST_F(OpTests, testGetCountNegativeIndex) {
     const std::string json =

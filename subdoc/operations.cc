@@ -497,7 +497,6 @@ Operation::do_container_size()
     }
 
     m_result->m_numbuf = std::to_string(size);
-    m_result->m_newlen = 1;
     m_result->m_match.assign(
         m_result->m_numbuf.c_str(), m_result->m_numbuf.size());
 
