@@ -386,10 +386,12 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
     CALLBACK_AND_POP_NOPOS(T); \
     state->pos_cur = CUR_POS;
 
-#define SPECIAL_POP \
+/* A value can't directly follow the special: a comma must come first */
+#define SPECIAL_POP            \
     CALLBACK_AND_POP(SPECIAL); \
-    jsn->expecting = 0; \
-    jsn->tok_last = 0; \
+    jsn->expecting = 0;        \
+    jsn->tok_last = 0;         \
+    jsn->can_insert = 0;
 
 #define CUR_CHAR (*(jsonsl_uchar_t*)c)
 

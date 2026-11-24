@@ -194,3 +194,32 @@ TEST_F(ValidateTest, testNumberGrammar) {
                 << number;
     }
 }
+
+TEST_F(ValidateTest, testMissingCommaAfterPrimitive) {
+    // A value directly following a primitive (without a comma) must be
+    // rejected, whether the value is a primitive or a container
+    for (const std::string_view txt : {"[1 2]",
+                                       "[true false]",
+                                       R"(["a" 1])",
+                                       "[9[]]",
+                                       "[5 {}]",
+                                       "[true{}]",
+                                       "[null []]",
+                                       "[[false {}]]",
+                                       R"({"a":1 []})",
+                                       R"({"a":1 "b":2})"}) {
+        EXPECT_NE(0, Validator::validate(txt.data(), txt.size(), nullptr))
+                << txt;
+    }
+    for (const std::string_view txt :
+         {"[1, 2]", "[9,[]]", "[5 , {}]", "[true,{}]", R"({"a":1 ,"b":[]})"}) {
+        EXPECT_EQ(0, Validator::validate(txt.data(), txt.size(), nullptr))
+                << txt;
+    }
+    EXPECT_EQ(0,
+              Validator::validate(
+                      "1, [2], 3", nullptr, -1, Validator::PARENT_ARRAY));
+    EXPECT_NE(0,
+              Validator::validate(
+                      "1 [2], 3", nullptr, -1, Validator::PARENT_ARRAY));
+}
