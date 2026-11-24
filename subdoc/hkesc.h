@@ -25,7 +25,7 @@ public:
     template <typename StateType>
     void set_hk_begin(const StateType *, const char *at) {
         m_strvalid = false;
-        m_hkerror = false;
+        m_hkstatus = UescapeConverter::Status::SUCCESS;
         m_hkbuf = at + 1;
     }
 
@@ -52,15 +52,27 @@ public:
 
         m_hkstr.clear();
 
-        m_hkerror = !UescapeConverter::convert(m_hkbuf, m_hklen, m_hkstr);
+        m_hkstatus = UescapeConverter::convert(m_hkbuf, m_hklen, m_hkstr);
         m_strvalid = true;
         return get_hk(nkey);
     }
 
-    /// True if the most recent get_hk() call found a malformed escape in
-    /// the key and could not decode it.
+    /**
+     * Check if the most recent get_hk() call couldn't decode the key. See
+     * hk_status() for why.
+     */
     bool hk_error() const {
-        return m_hkerror;
+        return !m_hkstatus;
+    }
+
+    /**
+     * Get the status of decoding the key in the most recent get_hk() call.
+     * A key which isn't valid JSON (Status::is_malformed()) can't be
+     * decoded, nor can some keys which are valid JSON (with an escaped NUL
+     * or a lone surrogate).
+     */
+    UescapeConverter::Status hk_status() const {
+        return m_hkstatus;
     }
 
     void hk_rawloc(Loc &loc) const {
@@ -73,7 +85,7 @@ private:
     size_t m_hklen = 0;
     bool m_hkesc = false;
     bool m_strvalid = false;
-    bool m_hkerror = false;
+    UescapeConverter::Status m_hkstatus = UescapeConverter::Status::SUCCESS;
     std::string m_hkstr;
 };
 }

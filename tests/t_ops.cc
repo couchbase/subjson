@@ -862,15 +862,36 @@ TEST_F(OpTests, testCounterTruncatedBuffer) {
 }
 
 TEST_F(OpTests, testMalformedHashKeyEscape) {
-    // An object key with an embedded \u0000 escape can't be
-    // decoded (UescapeConverter::convert() rejects embedded NULs).
-    // The document must be rejected outright rather than silently
-    // matching against whatever partial/garbled key text convert()
-    // managed to produce before failing.
-    std::string doc = R"({"\u0000bad":"x"})";
-    op.set_doc(doc);
-    Error rv = runOp(Command::GET, "foo");
-    ASSERT_EQ(Error::DOC_NOTJSON, rv);
+    // An object key with an embedded \u0000 escape or a lone surrogate
+    // can't be decoded (UescapeConverter::convert() rejects them), but it is
+    // valid JSON. Such a key can't be written in a path, so it never
+    // matches, whether or not it's decoded (keys which differ from the path
+    // in the first character aren't), rather than failing the operation.
+    for (const std::string key : {R"(\u0000bad)",
+                                  R"(\ud800)",
+                                  R"(\udc00)",
+                                  R"(b\ud800)",
+                                  R"(\ud800x)"}) {
+        std::string doc = R"({")" + key + R"(":"x","b":{"c":1}})";
+        op.set_doc(doc);
+        EXPECT_EQ(Error::PATH_ENOENT, runOp(Command::GET, "foo")) << key;
+        EXPECT_EQ(Error::PATH_ENOENT, runOp(Command::GET, "bad")) << key;
+        ASSERT_ERROK(runOp(Command::GET, "b.c"));
+        EXPECT_EQ("1", returnedMatch()) << key;
+        ASSERT_ERROK(runOp(Command::DICT_ADD, "d", "2"));
+        EXPECT_EQ(R"({")" + key + R"(":"x","b":{"c":1},"d":2})", getNewDoc());
+    }
+
+    // A malformed \u escape (jsonsl doesn't check the hex digits) isn't
+    // valid JSON, so the document must be rejected when the key is decoded
+    // rather than written to the new document
+    for (const std::string key : {R"(\uZZZZ)", R"(\u12)", R"(\u00G1)"}) {
+        std::string doc = R"({")" + key + R"(":"x","b":{"c":1}})";
+        op.set_doc(doc);
+        EXPECT_EQ(Error::DOC_NOTJSON, runOp(Command::GET, "b.c")) << key;
+        EXPECT_EQ(Error::DOC_NOTJSON, runOp(Command::DICT_ADD, "d", "2"))
+                << key;
+    }
 }
 
 TEST_F(OpTests, testResultPushNewdocCapacity) {

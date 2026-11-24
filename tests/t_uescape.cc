@@ -170,3 +170,24 @@ TEST_F(UescapeTests, testAllEscapes) {
         EXPECT_EQ(Status::INVALID_ESCAPE, rv.code()) << in;
     }
 }
+
+TEST_F(UescapeTests, testIsMalformed) {
+    // Valid JSON which can't be decoded to UTF-8
+    for (const std::string in :
+         {R"(\u0000)", R"(\ud800)", R"(\ud800x)", R"(\udc00)"}) {
+        std::string out;
+        const auto rv = UescapeConverter::convert(in, out);
+        ASSERT_FALSE(rv) << in;
+        EXPECT_FALSE(rv.is_malformed()) << in;
+    }
+    // Not valid JSON
+    for (const std::string in :
+         {R"(\uZZZZ)", R"(\u12)", R"(\u00G1)", R"(\x)"}) {
+        std::string out;
+        const auto rv = UescapeConverter::convert(in, out);
+        ASSERT_FALSE(rv) << in;
+        EXPECT_TRUE(rv.is_malformed()) << in;
+    }
+    std::string out;
+    EXPECT_FALSE(UescapeConverter::convert("a", out).is_malformed());
+}

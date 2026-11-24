@@ -474,16 +474,23 @@ static void push_callback(jsonsl_t jsn,
         size_t nkey;
         const char *key;
         key = ctx->get_hk(nkey);
-        if (ctx->hk_error()) {
-            // Malformed \u-escape in an object key: the document can't
-            // be reliably matched against the requested path.
-            m->status = JSONSL_ERROR_UESCAPE_TOOSHORT;
+        if (prtype == JSONSL_T_OBJECT && ctx->hk_status().is_malformed()) {
+            // A malformed escape (jsonsl doesn't check the hex digits of a
+            // \u escape): the document isn't JSON
+            m->status = JSONSL_ERROR_ESCAPE_INVALID;
             jsonsl_stop(jsn);
             return;
         }
-
-        /* Run the match */
-        st->mres = jsonsl_path_match(ctx->jpr, parent, st, key, nkey);
+        if (prtype == JSONSL_T_OBJECT && ctx->hk_error()) {
+            // A key which can't be decoded (with an escaped NUL or a lone
+            // surrogate, which is valid JSON) can't be written in a path
+            // (which can't contain \u escapes), so it doesn't match. Most
+            // such keys aren't even decoded, as find_object_member() skips
+            // the keys which differ from the path in the first character.
+            st->mres = JSONSL_MATCH_NOMATCH;
+        } else {
+            st->mres = jsonsl_path_match(ctx->jpr, parent, st, key, nkey);
+        }
 
         if (st->mres == JSONSL_MATCH_COMPLETE) {
             m->matchres = JSONSL_MATCH_COMPLETE;

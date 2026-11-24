@@ -54,6 +54,26 @@ public:
             return m_code;
         }
 
+        /**
+         * Check if the error is caused by a malformed escape, which makes
+         * the string invalid JSON. The other errors are for escapes which
+         * are valid JSON, but can't be decoded to UTF-8. Examples (string
+         * -> code -> malformed):
+         *
+         *     \u0000    EMBEDDED_NUL           no
+         *     \ud800    INCOMPLETE_SURROGATE   no (a lone high surrogate)
+         *     \ud800x   INVALID_SURROGATE      no
+         *     \udc00    INVALID_CODEPOINT      no (a lone low surrogate)
+         *     \uZZZZ    INVALID_HEXCHARS       yes
+         *     \u12      INVALID_HEXCHARS       yes
+         *     \x        INVALID_ESCAPE         yes
+         *
+         * @return true if the string isn't valid JSON
+         */
+        bool is_malformed() const {
+            return m_code == INVALID_HEXCHARS || m_code == INVALID_ESCAPE;
+        }
+
         Status(Code code) : m_code(code) {}
 
     private:
