@@ -19,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -107,6 +108,36 @@ TEST_F(JsonslUtilTest, JprMatchStateLevelZero) {
     EXPECT_EQ(JSONSL_MATCH_NOMATCH, matchResult);
     jsonsl_jpr_match_state_cleanup(jsn);
     jsonsl_jpr_destroy(jpr);
+}
+
+/**
+ * Error callback recording the error and its position, and stopping the
+ * parser.
+ */
+int recordError(jsonsl_t jsn,
+                jsonsl_error_t err,
+                jsonsl_state_st*,
+                jsonsl_char_t*) {
+    auto* result = static_cast<std::pair<jsonsl_error_t, size_t>*>(jsn->data);
+    *result = {err, jsn->pos};
+    return 0;
+}
+
+TEST_F(JsonslUtilTest, LiteralFollowedByNul) {
+    // A NUL byte after true/false/null used to match the terminating NUL of
+    // the literal being verified, and the next byte was then compared
+    // against memory beyond its end. It must be rejected right away.
+    using namespace std::string_literals;
+    for (const auto& literal : {"true"s, "false"s, "null"s}) {
+        const std::string doc = "[" + literal + "\0\0\0\0]"s;
+        std::pair<jsonsl_error_t, size_t> result{JSONSL_ERROR_SUCCESS, 0};
+        jsonsl_reset(jsn);
+        jsn->data = &result;
+        jsn->error_callback = recordError;
+        jsonsl_feed(jsn, doc.data(), doc.size());
+        EXPECT_EQ(JSONSL_ERROR_SPECIAL_EXPECTED, result.first) << literal;
+        EXPECT_EQ(literal.size() + 1, result.second) << literal;
+    }
 }
 
 TEST(JsonslUnescapeTest, InvalidCodepoints) {

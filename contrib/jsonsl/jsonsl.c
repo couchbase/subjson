@@ -417,8 +417,11 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
         INVOKE_ERROR(HKEY_EXPECTED); \
     }
 
+/* lit must be a string literal; the bounds check stops a character which
+ * matches the terminating NUL from moving the index past its end */
 #define VERIFY_SPECIAL(lit)                              \
-    if (CUR_CHAR != (lit)[CUR_POS - state->pos_begin]) { \
+    if (CUR_POS - state->pos_begin >= sizeof(lit) - 1 || \
+        CUR_CHAR != (lit)[CUR_POS - state->pos_begin]) { \
         INVOKE_ERROR(SPECIAL_EXPECTED);                  \
     }
 
