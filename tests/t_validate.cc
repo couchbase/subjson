@@ -147,3 +147,50 @@ TEST_F(ValidateTest, testControlCharactersInStrings) {
     EXPECT_EQ(0, Validator::validate(R"(["a b"])", nullptr));
     EXPECT_EQ(0, Validator::validate("[\"a\x7f\"]", nullptr));
 }
+
+TEST_F(ValidateTest, testNumberGrammar) {
+    for (const std::string_view number : {"0",
+                                          "-0",
+                                          "1",
+                                          "-1",
+                                          "10",
+                                          "-10",
+                                          "0.5",
+                                          "-0.5",
+                                          "1.25",
+                                          "1e5",
+                                          "1E5",
+                                          "1e+5",
+                                          "1e-5",
+                                          "0e5",
+                                          "-0e5",
+                                          "-0.5e-5",
+                                          "1.5E+10"}) {
+        const std::string txt = "[" + std::string(number) + "]";
+        EXPECT_EQ(0, Validator::validate(txt, nullptr)) << number;
+    }
+
+    for (const std::string_view number : {"01",
+                                          "00",
+                                          "-01",
+                                          "-00",
+                                          "-01.5",
+                                          "1.e5",
+                                          "0.e1",
+                                          "1.E5",
+                                          "-1.e5",
+                                          "1e.5",
+                                          "1e5.3",
+                                          "1e+5.3",
+                                          "1.",
+                                          "-",
+                                          "1e",
+                                          "1e+",
+                                          "1.5.5",
+                                          "1e5e5"}) {
+        const std::string txt = "[" + std::string(number) + "]";
+        EXPECT_EQ(JSONSL_ERROR_INVALID_NUMBER,
+                  Validator::validate(txt, nullptr))
+                << number;
+    }
+}

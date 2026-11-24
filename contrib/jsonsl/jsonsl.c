@@ -505,7 +505,10 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
                 }
                 CONTINUE_NEXT_CHAR();
 
-            } else if (state->special_flags == JSONSL_SPECIALf_ZERO) {
+            } else if ((state->special_flags & ~JSONSL_SPECIALf_SIGNED) ==
+                       JSONSL_SPECIALf_ZERO) {
+                /* A leading zero, which may follow a minus sign: 0, -0 and
+                 * 0.5 are valid, 01 and -01 aren't */
                 if (isdigit(CUR_CHAR)) {
                     /* Following a zero! */
                     INVOKE_ERROR(INVALID_NUMBER);
@@ -527,7 +530,10 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
                     CONTINUE_NEXT_CHAR();
 
                 case '.':
-                    if (state->special_flags & JSONSL_SPECIALf_FLOAT) {
+                    /* There can only be one fraction, before the exponent:
+                     * 1.5e3 is valid, 1.2.3, 1e5.3 and 1e.5 aren't */
+                    if (state->special_flags &
+                        (JSONSL_SPECIALf_FLOAT | JSONSL_SPECIALf_EXPONENT)) {
                         INVOKE_ERROR(INVALID_NUMBER);
                     }
                     state->special_flags |= JSONSL_SPECIALf_FLOAT;
@@ -536,7 +542,10 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
 
                 case 'e':
                 case 'E':
-                    if (state->special_flags & JSONSL_SPECIALf_EXPONENT) {
+                    /* The fraction (if any) must have a digit: 1.0e5 is
+                     * valid, 1.e5 isn't */
+                    if ((state->special_flags & JSONSL_SPECIALf_EXPONENT) ||
+                        STATE_NUM_LAST == '.') {
                         INVOKE_ERROR(INVALID_NUMBER);
                     }
                     state->special_flags |= JSONSL_SPECIALf_EXPONENT;
