@@ -54,14 +54,29 @@ public:
     /**
      * Convenience function to scan an item and see if it's JSON.
      *
+     * Examples (mode, value -> result):
+     *
+     *     PARENT_NONE    {"a":1}    SUCCESS
+     *     PARENT_NONE    [1,2]      SUCCESS
+     *     PARENT_NONE    1, "x"     STRING_OUTSIDE_CONTAINER (not a container)
+     *     PARENT_NONE    [1],       TRAILING_COMMA
+     *     PARENT_NONE    {} {}      CANT_INSERT (more than one value)
+     *     PARENT_ARRAY   1,2        SUCCESS
+     *     PARENT_ARRAY   [1],{}     SUCCESS
+     *     PARENT_ARRAY   1,         TRAILING_COMMA
+     *     PARENT_DICT    {}         SUCCESS
+     *     PARENT_DICT    1,2        HKEY_EXPECTED
+     *
      * @param s Buffer to check
      * @param n Size of buffer
      * @param jsn Parser. If NULL, one will be allocated and freed internally
      * @param maxdepth The maximum allowable depth of the value. This should
      *        less than COMPONENTS_ALLOC
-     * @param mode The context in which the value should be checked. This is one of
-     * the @ref Option constants. The mode may also be combined
-     * with one of the flags to add additional constraints on the added value.
+     * @param mode The context in which the value should be checked. This is one
+     * of the @ref Option constants. The mode may also be combined with one of
+     * the flags to add additional constraints on the added value. The flags
+     * require a parent (PARENT_ARRAY or PARENT_DICT), and
+     * JSONSL_ERROR_GENERIC is returned if they're combined with PARENT_NONE.
      *
      * @return JSONSL_ERROR_SUCCESS if JSON, error code otherwise.
      */

@@ -10,6 +10,7 @@ licenses/APL2.txt.
 
 #include "subdoc-tests-common.h"
 #include "subdoc/validate.h"
+#include <array>
 
 using Subdoc::Validator;
 
@@ -222,4 +223,62 @@ TEST_F(ValidateTest, testMissingCommaAfterPrimitive) {
     EXPECT_NE(0,
               Validator::validate(
                       "1 [2], 3", nullptr, -1, Validator::PARENT_ARRAY));
+}
+
+TEST_F(ValidateTest, testRootMustBeSingleContainer) {
+    // Without a parent the value must be a single container, whether or not
+    // it's followed by whitespace
+    for (const std::string_view txt : {"null",
+                                       "null ",
+                                       "1",
+                                       "1 ",
+                                       "-1.5\n",
+                                       "true\t",
+                                       R"("x")",
+                                       R"("x" )"}) {
+        EXPECT_EQ(JSONSL_ERROR_STRING_OUTSIDE_CONTAINER,
+                  Validator::validate(txt.data(), txt.size(), nullptr))
+                << txt;
+    }
+    for (const std::string_view txt : {"[1],", "{},", "[1] , ", "[],\n"}) {
+        EXPECT_EQ(JSONSL_ERROR_TRAILING_COMMA,
+                  Validator::validate(txt.data(), txt.size(), nullptr))
+                << txt;
+    }
+    // Input truncated after a comma inside the root isn't a trailing comma
+    for (const std::string_view txt : {"[1,", R"({"a":1,)", "[[1],", "[1, "}) {
+        EXPECT_EQ(Validator::EPARTIAL,
+                  Validator::validate(txt.data(), txt.size(), nullptr))
+                << txt;
+    }
+    EXPECT_EQ(Validator::EMULTIELEM, Validator::validate("[1],[2]", nullptr));
+    EXPECT_EQ(0, Validator::validate(" [1] ", nullptr));
+    EXPECT_EQ(0, Validator::validate("{}\n", nullptr));
+
+    // The primitives are valid in the context of a parent
+    EXPECT_EQ(
+            0,
+            Validator::validate("null ", nullptr, -1, Validator::PARENT_ARRAY));
+    EXPECT_EQ(0,
+              Validator::validate("1 ", nullptr, -1, Validator::PARENT_DICT));
+}
+
+TEST_F(ValidateTest, testValueFlagsRequireParent) {
+    // The VALUE_xxx flags constrain the value within its parent, so they
+    // can't be used without one
+    const std::array<int, 3> flags{
+            Validator::VALUE_SINGLE,
+            Validator::VALUE_PRIMITIVE,
+            Validator::VALUE_SINGLE | Validator::VALUE_PRIMITIVE};
+    for (const auto flag : flags) {
+        for (const std::string_view txt : {"[1]", "[1,2]", "[[1]]", "1 "}) {
+            EXPECT_EQ(JSONSL_ERROR_GENERIC,
+                      Validator::validate(txt.data(),
+                                          txt.size(),
+                                          nullptr,
+                                          -1,
+                                          Validator::PARENT_NONE | flag))
+                    << txt << " flags " << flag;
+        }
+    }
 }

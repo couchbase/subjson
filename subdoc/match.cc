@@ -985,6 +985,8 @@ struct validate_ctx {
     int err = 0;
     int rootcount = 0;
     int flags = 0;
+    /** The parent (PARENT_xxx) the value is validated in the context of */
+    int type = 0;
     int maxdepth = 0;
 };
 
@@ -1014,6 +1016,15 @@ validate_callback(jsonsl_t jsn, jsonsl_action_t action,
     if (state->level == 1) {
         // Root element
         ctx->rootcount++;
+        if (ctx->type == Validator::PARENT_NONE &&
+            action == JSONSL_ACTION_PUSH && state->type == JSONSL_T_SPECIAL) {
+            // A value without a parent must be a container (jsonsl rejects
+            // strings at the root with the same error). This used to be
+            // caught only when nothing followed the primitive, as jsonsl
+            // doesn't end (pop) it without a following character.
+            ctx->err = JSONSL_ERROR_STRING_OUTSIDE_CONTAINER;
+            jsonsl_stop(jsn);
+        }
 
     } else if (state->level == 2 && action == JSONSL_ACTION_PUSH) {
         if (ctx->flags & Validator::VALUE_PRIMITIVE) {
@@ -1090,6 +1101,7 @@ Validator::validate(const char *s, size_t n, jsonsl_t jsn, int maxdepth, int mod
 
     ctx.maxdepth = maxdepth;
     ctx.flags = flags;
+    ctx.type = type;
 
     jsn->call_OBJECT = 1;
     jsn->call_LIST = 1;
@@ -1100,6 +1112,13 @@ Validator::validate(const char *s, size_t n, jsonsl_t jsn, int maxdepth, int mod
     jsn->data = &ctx;
 
     if (type == PARENT_NONE) {
+        if (flags != 0) {
+            // The VALUE_xxx flags constrain the value inside the parent
+            // wrapper. Without one they'd be applied to the members of the
+            // value itself.
+            ctx.err = JSONSL_ERROR_GENERIC;
+            goto GT_ERR;
+        }
         l_pre = l_post = &validate_NOOP;
     } else if (type == PARENT_ARRAY) {
         l_pre = &validate_ARRAY_PRE;
@@ -1114,6 +1133,16 @@ Validator::validate(const char *s, size_t n, jsonsl_t jsn, int maxdepth, int mod
 
     jsonsl_feed(jsn, l_pre->at, l_pre->length);
     jsonsl_feed(jsn, s, n);
+
+    // jsonsl accepts commas between root values (and so a trailing comma
+    // after the root), which the closing bracket in the other modes catches.
+    // The root must have ended (level 0), as tok_last is also a comma when
+    // the input is truncated after a comma inside the root ("[1,"), which
+    // is reported as EPARTIAL.
+    if (ctx.err == JSONSL_ERROR_SUCCESS && type == PARENT_NONE &&
+        jsn->level == 0 && jsn->tok_last == ',') {
+        ctx.err = JSONSL_ERROR_TRAILING_COMMA;
+    }
 
     if (ctx.err == JSONSL_ERROR_SUCCESS) {
         jsonsl_feed(jsn, l_post->at, l_post->length);
