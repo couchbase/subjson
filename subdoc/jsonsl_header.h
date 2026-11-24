@@ -19,8 +19,13 @@
 
 #define JSONSL_STATE_USER_FIELDS \
     int mres;
+/* For string components, pstr/len is the (unescaped) key compared with
+ * the keys in the document, and escaped/nescaped is the key as written in
+ * the path (JSON-escaped), which is what is written to the document */
 #define JSONSL_JPR_COMPONENT_USER_FIELDS \
-    bool is_neg;
+    bool is_neg;                         \
+    const char* escaped;                 \
+    size_t nescaped;
 
 #ifdef INCLUDE_JSONSL_SRC
 #if defined(__GNUC__) || defined(__clang__)

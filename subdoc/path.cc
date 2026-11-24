@@ -10,20 +10,25 @@
 
 #define INCLUDE_JSONSL_SRC
 #include "path.h"
+#include "uescape.h"
 #include <charconv>
+#include <cstring>
 
 using namespace Subdoc;
 
-const char *
-Path::convert_escaped(const char *src, size_t& len)
-{
+/** Get an (empty) string which remains valid until the path is cleared */
+std::string& Path::alloc_string() {
     if (m_cached.empty()) {
         m_used.push_back(new std::string());
     } else {
         m_used.push_back(m_cached.back());
         m_cached.pop_back();
     }
-    std::string& s = *m_used.back();
+    return *m_used.back();
+}
+
+const char* Path::convert_escaped(const char* src, size_t& len) {
+    std::string& s = alloc_string();
     s.reserve(len);
 
     for (size_t ii = 0; ii < len; ii++) {
@@ -35,6 +40,24 @@ Path::convert_escaped(const char *src, size_t& len)
     }
     len = s.size();
     return s.c_str();
+}
+
+/**
+ * Decode the escape sequences in a (JSON-escaped) path component, so that
+ * it can be compared with the (decoded) keys in the document.
+ *
+ * @param src The component
+ * @param len The length of the component; set to the length of the decoded
+ *            component
+ * @return The decoded component, or nullptr if it can't be decoded
+ */
+const char* Path::unescape_json(const char* src, size_t& len) {
+    std::string& decoded = alloc_string();
+    if (!UescapeConverter::convert(src, len, decoded)) {
+        return nullptr;
+    }
+    len = decoded.size();
+    return decoded.c_str();
 }
 
 /**
@@ -124,6 +147,31 @@ static bool is_quoted(const char* component, size_t len) {
     return run % 2 == 0;
 }
 
+/**
+ * Add a (dictionary key) component to the path.
+ *
+ * The component is kept in two forms: the key as written in the path
+ * (JSON-escaped, with the backtick quoting removed) is what is written to
+ * the document when a new key is created (`escaped`), and the decoded key
+ * is what is compared with the (decoded) keys in the document (`pstr`).
+ * \u escapes aren't allowed in a path (Path::parse_string() rejects them),
+ * but the keys in the document may use them. Examples (component ->
+ * escaped -> pstr):
+ *
+ *     a           a           a
+ *     a\n         a\n         a<newline>     (also matches "a\u000a")
+ *     a\/b        a\/b        a/b            (also matches "a\u002fb")
+ *     \"q\"       \"q\"       "q"
+ *     a\\u0041    a\\u0041    a\u0041        (a, backslash, u0041)
+ *     `a.b`       a.b         a.b
+ *
+ * See "Path" in kv_engine/docs/SubDocument.md for the path syntax.
+ *
+ * @param component The component as written in the path
+ * @param len The length of the component
+ * @param n_backtick The number of backticks in the component
+ * @return 0 on success, or the error (JSONSL_ERROR_xxx)
+ */
 int
 Path::add_str_component(const char *component, size_t len, int n_backtick)
 {
@@ -146,9 +194,20 @@ Path::add_str_component(const char *component, size_t len, int n_backtick)
         component = convert_escaped(component, len);
     }
 
+    const char* key = component;
+    size_t nkey = len;
+    if (std::memchr(component, '\\', len) != nullptr) {
+        key = unescape_json(component, nkey);
+        if (key == nullptr) {
+            return JSONSL_ERROR_JPR_BADPATH;
+        }
+    }
+
     Component& jpr_comp = add(JSONSL_PATH_STRING);
-    jpr_comp.pstr = const_cast<char*>(component);
-    jpr_comp.len = len;
+    jpr_comp.pstr = const_cast<char*>(key);
+    jpr_comp.len = nkey;
+    jpr_comp.escaped = component;
+    jpr_comp.nescaped = len;
     jpr_comp.is_neg = false;
     return 0;
 }
@@ -164,6 +223,8 @@ Path::add_array_index(long ixnum)
     comp.len = 0;
     comp.idx = ixnum;
     comp.pstr = nullptr;
+    comp.escaped = nullptr;
+    comp.nescaped = 0;
     if (ixnum == -1) {
         has_negix = true;
         comp.is_neg = true;
@@ -343,6 +404,8 @@ Path::clear() {
     for (ii = 1; ii < size(); ii++) {
         Component& comp = get_component(ii);
         comp.pstr = nullptr;
+        comp.escaped = nullptr;
+        comp.nescaped = 0;
         comp.ptype = JSONSL_PATH_NONE;
         comp.is_neg = false;
     }

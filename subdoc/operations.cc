@@ -224,8 +224,8 @@ Operation::do_store_dict()
         if (!is_valid_key(comp)) {
             return Error::PATH_EINVAL;
         }
-        newdoc_at(2).at = comp.pstr;
-        newdoc_at(2).length = comp.len;
+        newdoc_at(2).at = comp.escaped;
+        newdoc_at(2).length = comp.nescaped;
 
         /* Close the quote and add the dictionary key */
         newdoc_at(3) = loc_QUOTE_COLON; /* ": */
@@ -288,7 +288,7 @@ Error Operation::do_mkdir_p(MkdirPMode mode) {
         return Error::PATH_ENOENT;
     }
     m_result->m_bkbuf += '"';
-    m_result->m_bkbuf.append(comp->pstr, comp->len);
+    m_result->m_bkbuf.append(comp->escaped, comp->nescaped);
     m_result->m_bkbuf += "\":";
 
     /* The next set of components must be created as entries within the
@@ -299,7 +299,7 @@ Error Operation::do_mkdir_p(MkdirPMode mode) {
             return Error::PATH_ENOENT;
         }
         m_result->m_bkbuf += "{\"";
-        m_result->m_bkbuf.append(comp->pstr, comp->len);
+        m_result->m_bkbuf.append(comp->escaped, comp->nescaped);
         m_result->m_bkbuf += "\":";
     }
     if (mode == MKDIR_P_ARRAY) {
@@ -908,7 +908,9 @@ bool Operation::is_strictly_valid(int mode) const {
  */
 bool Operation::is_valid_key(const Path::Component& component) const {
     return m_checker->validateChunks(
-            {"\"", std::string_view{component.pstr, component.len}, "\""});
+            {"\"",
+             std::string_view{component.escaped, component.nescaped},
+             "\""});
 }
 
 size_t Operation::get_maxdepth(DepthMode mode) const {

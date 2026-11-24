@@ -14,7 +14,14 @@ using namespace Subdoc;
 
 class PathTests : public testing::Test {};
 
+/** Get the component as written in the path (JSON-escaped) */
 static std::string getComponentString(const Path& nj, int ix) {
+    const auto& comp = nj.get_component(ix);
+    return {comp.escaped, comp.nescaped};
+}
+
+/** Get the (unescaped) component compared with the keys in the document */
+static std::string getComponentKey(const Path& nj, int ix) {
     const auto& comp = nj.get_component(ix);
     return {comp.pstr, comp.len};
 }
@@ -258,6 +265,26 @@ TEST_F(PathTests, testJsonEscapes) {
     pth = "\\"
           "\"quoted.path";
     ASSERT_EQ(0, ss.parse(pth));
+}
+
+// A component is kept both as written (for writing it to the document)
+// and with its escapes decoded (for comparing it with the document's keys)
+TEST_F(PathTests, testDecodedComponents) {
+    Path ss;
+    ASSERT_EQ(0, ss.parse(R"(a\nb.\"q\".x\/y.\\.`c\td`.plain)"));
+    ASSERT_EQ(7UL, ss.size());
+    EXPECT_EQ(R"(a\nb)", getComponentString(ss, 1));
+    EXPECT_EQ("a\nb", getComponentKey(ss, 1));
+    EXPECT_EQ(R"(\"q\")", getComponentString(ss, 2));
+    EXPECT_EQ(R"("q")", getComponentKey(ss, 2));
+    EXPECT_EQ(R"(x\/y)", getComponentString(ss, 3));
+    EXPECT_EQ("x/y", getComponentKey(ss, 3));
+    EXPECT_EQ(R"(\\)", getComponentString(ss, 4));
+    EXPECT_EQ(R"(\)", getComponentKey(ss, 4));
+    EXPECT_EQ(R"(c\td)", getComponentString(ss, 5));
+    EXPECT_EQ("c\td", getComponentKey(ss, 5));
+    EXPECT_EQ("plain", getComponentString(ss, 6));
+    EXPECT_EQ("plain", getComponentKey(ss, 6));
 }
 
 TEST_F(PathTests, testUtf8Path) {

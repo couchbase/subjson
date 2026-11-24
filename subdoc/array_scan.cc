@@ -661,7 +661,20 @@ ArrayScanResult find_object_member(std::string_view buffer,
     bool escaped = false;
     // Return false (to stop the scan) if the member (beginning with its
     // key) has the requested key or a key with an escape sequence which
-    // may be equal to it
+    // may be equal to it. Keys with an escape are left to the caller to
+    // decode and compare (Status::Escaped). Examples for the key ab (raw key
+    // in the document -> result):
+    //
+    //     ab          found
+    //     xb          skipped (the first character differs)
+    //     ac, abc     skipped
+    //     \u0061b     escaped (starts with an escape)
+    //     a\u0062     escaped (an escape within the length of the key)
+    //     ab\n        escaped (continues with an escape)
+    //
+    // and for the key a":" (raw key a, followed by the colon and value):
+    //
+    //     a":""}      skipped (the raw key ends at the quote)
     auto visitor = [key, &escaped](std::string_view member) {
         if (member.size() < 2 || member.front() != '"') {
             return true;
@@ -676,18 +689,27 @@ ArrayScanResult find_object_member(std::string_view buffer,
             return true;
         }
         // The unescaped key is equal to the raw key up to the first
-        // backslash, so it can only be equal to the requested key if the
-        // raw key is, or if there is a backslash where they differ (or
-        // before; it is cheaper to look for one in the whole prefix)
-        if (std::memcmp(raw.data(), key.data(), key.size()) == 0) {
+        // backslash. Without a backslash in the prefix, the keys are equal
+        // if the raw key is (and ends there), and can only be equal if the
+        // raw key continues with an escape. Otherwise leave the comparison
+        // to the caller (a backslash in the prefix may also be part of the
+        // requested key, so a byte-wise match isn't conclusive).
+        if (std::memchr(raw.data(), '\\', key.size()) == nullptr) {
+            if (std::memcmp(raw.data(), key.data(), key.size()) != 0) {
+                return true;
+            }
+            if (std::memchr(raw.data(), '"', key.size()) != nullptr) {
+                // The (decoded) requested key contains a quote, but in the
+                // raw key it isn't escaped and ends the key, so the raw key
+                // is shorter
+                return true;
+            }
             if (raw[key.size()] == '"') {
                 return false;
             }
             if (raw[key.size()] != '\\') {
                 return true;
             }
-        } else if (std::memchr(raw.data(), '\\', key.size()) == nullptr) {
-            return true;
         }
         escaped = true;
         return false;

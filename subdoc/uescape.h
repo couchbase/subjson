@@ -16,17 +16,34 @@
 
 namespace Subdoc {
 
+/**
+ * Decode the contents of a JSON string (without the quotes): all escape
+ * sequences are decoded, with \u escapes (and surrogate pairs) converted to
+ * UTF-8. Used to compare object keys with path components, as the same
+ * string may be written with different escapes. Examples (input -> output):
+ *
+ *     a\nb           a<newline>b
+ *     a\/b           a/b
+ *     caf\u00e9      caf followed by U+00E9 as UTF-8 (c3 a9)
+ *     \ud83d\ude00   U+1F600 as UTF-8 (f0 9f 98 80), from a surrogate pair
+ *     a\\u0041       a\u0041 (an escaped backslash, not a \u escape)
+ *     \u0000         error (EMBEDDED_NUL)
+ *     \ud800         error (INCOMPLETE_SURROGATE, a lone high surrogate)
+ *     \x             error (INVALID_ESCAPE)
+ */
 class UescapeConverter {
 public:
     class Status {
     public:
         enum Code {
             SUCCESS,
-            INCOMPLETE_SURROGATE, // End of string encountered with incomplete surrogate
+            INCOMPLETE_SURROGATE, // End of string encountered with incomplete
+                                  // surrogate
             INVALID_SURROGATE, // Invalid surrogate pair
             EMBEDDED_NUL, // found embedded 0x00 pair
             INVALID_HEXCHARS,
-            INVALID_CODEPOINT
+            INVALID_CODEPOINT,
+            INVALID_ESCAPE // Unknown escape, or a backslash at the end
         };
 
         operator bool() const {
@@ -65,6 +82,35 @@ public:
 
 
 private:
+    /**
+     * Decode the character following the backslash of an escape other than
+     * a \u escape.
+     *
+     * @param escaped The character following the backslash
+     * @return The character the escape represents, or 0 if it's not a
+     *         valid JSON escape
+     */
+    static char decode_escape(char escaped) {
+        switch (escaped) {
+        case '"':
+        case '\\':
+        case '/':
+            return escaped;
+        case 'b':
+            return '\b';
+        case 'f':
+            return '\f';
+        case 'n':
+            return '\n';
+        case 'r':
+            return '\r';
+        case 't':
+            return '\t';
+        default:
+            return 0;
+        }
+    }
+
     inline bool is_uescape(size_t pos);
     inline void append_utf8(char32_t pt);
     inline Status handle_uescape(size_t pos);
@@ -92,15 +138,21 @@ UescapeConverter::convert()
             // surrogate; anything else in between (even ordinary text)
             // means the pairing is broken.
             return Status::INVALID_SURROGATE;
+        } else if (m_inbuf[ii] == '\\') {
+            // Decode the escape as well, so that the 'u' of an escaped
+            // backslash followed by "u" (\\u) isn't taken as the start of
+            // a \u escape
+            if (ii + 1 == m_inlen) {
+                return Status::INVALID_ESCAPE;
+            }
+            ++ii;
+            const auto decoded = decode_escape(m_inbuf[ii]);
+            if (decoded == 0) {
+                return Status::INVALID_ESCAPE;
+            }
+            m_out += decoded;
         } else {
             m_out += m_inbuf[ii];
-            if (m_inbuf[ii] == '\\' && ii + 1 < m_inlen) {
-                // Copy the escaped character as well, so that the 'u' of
-                // an escaped backslash followed by "u" (\\u) isn't taken
-                // as the start of a \u escape
-                ++ii;
-                m_out += m_inbuf[ii];
-            }
         }
     }
     if (last_codepoint) {

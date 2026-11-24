@@ -130,21 +130,43 @@ TEST_F(UescapeTests, testMultiByteUtf8AndEdgeCases) {
     ASSERT_FALSE(rv);
     EXPECT_EQ(Status::INVALID_SURROGATE, rv.code());
 
-    // Non-\u escapes and trailing backslash are preserved verbatim
+    // Non-\u escapes are decoded as well
     out.clear();
-    rv = UescapeConverter::convert(R"(a\nb\u0041c\)", out);
+    rv = UescapeConverter::convert(R"(a\nb\u0041c)", out);
     ASSERT_TRUE(rv);
-    EXPECT_EQ("a\\nbAc\\", out);
+    EXPECT_EQ("a\nbAc", out);
 
     // An escaped backslash followed by "u" isn't a \u escape
     out.clear();
     rv = UescapeConverter::convert(R"(a\\u0041)", out);
     ASSERT_TRUE(rv);
-    EXPECT_EQ(R"(a\\u0041)", out);
+    EXPECT_EQ(R"(a\u0041)", out);
 
     // ... but a \u escape following an escaped backslash is
     out.clear();
     rv = UescapeConverter::convert(R"(a\\\u0041)", out);
     ASSERT_TRUE(rv);
-    EXPECT_EQ(R"(a\\A)", out);
+    EXPECT_EQ(R"(a\A)", out);
+}
+
+TEST_F(UescapeTests, testAllEscapes) {
+    std::string out;
+    auto rv = UescapeConverter::convert(R"(\"\\\/\b\f\n\r\t)", out);
+    ASSERT_TRUE(rv);
+    EXPECT_EQ("\"\\/\b\f\n\r\t", out);
+
+    // The same characters written as \u escapes decode to the same string
+    std::string uescaped;
+    rv = UescapeConverter::convert(
+            R"(\u0022\u005c\u002f\u0008\u000c\u000a\u000d\u0009)", uescaped);
+    ASSERT_TRUE(rv);
+    EXPECT_EQ(out, uescaped);
+
+    // Unknown escapes, and a backslash at the end
+    for (const std::string in : {R"(a\x)", R"(\')", R"(\U0041)", R"(abc\)"}) {
+        out.clear();
+        rv = UescapeConverter::convert(in, out);
+        ASSERT_FALSE(rv) << in;
+        EXPECT_EQ(Status::INVALID_ESCAPE, rv.code()) << in;
+    }
 }

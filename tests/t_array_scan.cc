@@ -667,6 +667,23 @@ TEST(ArrayScanTest, FindObjectMember) {
     ASSERT_EQ(ScanStatus::Found, result.status);
     EXPECT_EQ(2, result.found_index);
 
+    // A raw key which is byte-wise equal to the (unescaped) requested key
+    // containing a backslash isn't necessarily equal to it: ab\" is ab"
+    // unescaped, not ab\ (as written in the document, "ab\\")
+    result = find_object_member(R"({"x":1,"ab\"":2,"ab\\":3})", "ab\\", depth);
+    ASSERT_EQ(ScanStatus::Escaped, result.status);
+    EXPECT_EQ(1, result.found_index);
+
+    // A requested key containing a quote can't be byte-wise equal to a raw
+    // key, as an unescaped quote ends the raw key: a":"" is the key a (and
+    // its value), not the key a":"
+    result = find_object_member(R"({"a":""})", R"(a":")", depth);
+    ASSERT_EQ(ScanStatus::Success, result.status);
+    EXPECT_EQ(1, result.num_elements);
+    result = find_object_member(R"({"a":"","a\":\"":1})", R"(a":")", depth);
+    ASSERT_EQ(ScanStatus::Escaped, result.status);
+    EXPECT_EQ(1, result.found_index);
+
     // Not an object, malformed and too deep
     EXPECT_EQ(ScanStatus::Malformed,
               find_object_member("[1]", "a", depth).status);

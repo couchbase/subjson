@@ -112,7 +112,9 @@ public:
     jsonsl_error_t add_array_index(long ixnum);
     bool has_negix; /* True if there is a negative array index in the path */
 private:
+    inline std::string& alloc_string();
     inline const char * convert_escaped(const char *src, size_t &len);
+    inline const char* unescape_json(const char* src, size_t& len);
     inline int add_num_component(const char *component, size_t len);
     inline int add_str_component(const char *component, size_t len, int n_backtick);
     inline int parse_bracket(const char *path, size_t len, size_t *n_comsumed);

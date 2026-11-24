@@ -9,10 +9,11 @@
  */
 #pragma once
 
-// Template class for dealing with escaped hash keys (specifically, those
-// which contain 'u-escapes'.
-// This is required for comparison: All JSON characters have a single form
-// of representation, except for those which must be escaped.
+// Template class for dealing with escaped hash keys.
+// This is required for comparison: the same key may be written with
+// different escapes (e.g. "\/" and "/", or "\n" and "\u000a"), so keys with
+// escapes are decoded before they're compared with the (decoded) path
+// component.
 // Implemented as a template because we might 'customize' the ABI for jsonsl
 // depending on the parsing mode.
 #include "uescape.h"
@@ -51,15 +52,13 @@ public:
 
         m_hkstr.clear();
 
-        // TODO: use jsonsl_util_unescape_ex() instead. However this requires
-        // a dedicated character table
         m_hkerror = !UescapeConverter::convert(m_hkbuf, m_hklen, m_hkstr);
         m_strvalid = true;
         return get_hk(nkey);
     }
 
-    /// True if the most recent get_hk() call found a malformed \u
-    /// escape in the key and could not decode it.
+    /// True if the most recent get_hk() call found a malformed escape in
+    /// the key and could not decode it.
     bool hk_error() const {
         return m_hkerror;
     }

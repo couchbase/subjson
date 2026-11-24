@@ -1428,6 +1428,73 @@ TEST_F(OpTests, testBacktickKey) {
     EXPECT_EQ(R"({"`":1})", getNewDoc());
 }
 
+// The keys in the document and the path may write the same key with
+// different escapes; they must be compared with the escapes decoded
+TEST_F(OpTests, testKeysComparedUnescaped) {
+    struct Case {
+        std::string doc;
+        std::string path;
+        bool found;
+    };
+    const std::vector<Case> cases = {
+            // a, backslash, n vs. a, newline
+            {R"({"a\u005cn":1})", R"(a\n)", false},
+            {R"({"a\u005cn":1})", R"(a\\n)", true},
+            {R"({"a\\n":1})", R"(a\\n)", true},
+            {R"({"a\\n":1})", R"(a\n)", false},
+            {R"({"\u000a":1})", R"(\n)", true},
+            {R"({"\n":1})", R"(\n)", true},
+            {R"({"\u0022":1})", R"(\")", true},
+            {R"({"\"":1})", R"(\")", true},
+            {R"({"\/":1})", "/", true},
+            {R"({"/":1})", R"(\/)", true},
+            {R"({"\u0041b":1})", "Ab", true},
+            {R"({"caf\u00e9":1})", "caf\xc3\xa9", true},
+            {R"({"x":0,"\t":1})", R"(\t)", true},
+            {R"({"x":0,"\u0009":1})", R"(\t)", true},
+            // a, quote, colon, quote vs. the key a followed by its value
+            {R"({"a":""})", R"(a\":\")", false},
+            {R"({"a":"","a\":\"":1})", R"(a\":\")", true},
+    };
+    for (const auto& test : cases) {
+        op.set_doc(test.doc);
+        const auto rv = runOp(Command::GET, test.path);
+        if (test.found) {
+            EXPECT_EQ(Error::SUCCESS, rv) << test.doc << " " << test.path;
+            EXPECT_EQ("1", returnedMatch()) << test.doc << " " << test.path;
+        } else {
+            EXPECT_EQ(Error::PATH_ENOENT, rv) << test.doc << " " << test.path;
+        }
+    }
+
+    // \u escapes aren't supported in paths
+    std::string doc = R"({"\t":1})";
+    op.set_doc(doc);
+    EXPECT_EQ(Error::PATH_EINVAL, runOp(Command::GET, R"(\u0009)"));
+
+    // Nested, and with the key found after other members
+    doc = R"({"a":{"b":0},"\u0061\/":{"\"":[1,2]}})";
+    op.set_doc(doc);
+    ASSERT_ERROK(runOp(Command::GET, R"(a\/.\"[1])"));
+    EXPECT_EQ("2", returnedMatch());
+
+    // An existing key written with other escapes is found by DICT_ADD, and
+    // a new key is written as in the path
+    doc = R"({"\/":1})";
+    op.set_doc(doc);
+    EXPECT_EQ(Error::DOC_EEXISTS, runOp(Command::DICT_ADD, "/", "2"));
+    ASSERT_ERROK(runOp(Command::DICT_UPSERT, "/", "2"));
+    EXPECT_EQ(R"({"\/":2})", getNewDoc());
+    ASSERT_ERROK(runOp(Command::DICT_ADD, R"(n\n)", "3"));
+    EXPECT_EQ(R"({"\/":1,"n\n":3})", getNewDoc());
+    // Keep raw strings ending in \" out of macro arguments, as MSVC's
+    // preprocessor fails to tokenize them (C2017)
+    const std::string nestedPath = R"(p\/.q\")";
+    const std::string nestedDoc = R"({"\/":1,"p\/":{"q\"":4}})";
+    ASSERT_ERROK(runOp(Command::DICT_ADD_P, nestedPath, "4"));
+    EXPECT_EQ(nestedDoc, getNewDoc());
+}
+
 TEST_F(OpTests, testUpsertArrayIndex) {
     // This test verifies some corner cases where there is a missing
     // array index which would normally be treated like a dictionary.
