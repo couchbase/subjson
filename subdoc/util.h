@@ -61,14 +61,30 @@ public:
 
     static const char *jsonerr(jsonsl_error_t err);
 
-    /// Determines the type of container the parent object must be. It derives
-    /// this from the path.
-    /// @param command the command associated with this path
-    /// @param path the path
-    /// @param length of the path
-    /// @return JSONL_T_ROOT or JSONSL_T_LIST if the path parent should be
-    ///     a list or or dictionary. JSONSL_T_UNKNOWN if the parent type cannot
-    ///     be determined.
+    /**
+     * Determine the type of the root of a new document, when one is
+     * created for the path (e.g. by kv_engine for the Mkdoc and Add doc
+     * flags). The root is an array if the path starts with an array index,
+     * or if the path is empty and the command operates on an array.
+     * Whitespace is part of the first key (as in Path::parse()), so it isn't
+     * skipped. Examples (command, path -> root):
+     *
+     *     ARRAY_APPEND   ""         array
+     *     DICT_UPSERT    ""         unknown (the path can't be empty)
+     *     any            "[0].x"    array
+     *     any            " [0].x"   object (the first key is " ")
+     *     ARRAY_APPEND   "a"        object (the array is under the key a)
+     *     any            "`[0]`"    object (the first key is [0])
+     *
+     * See "Creating missing documents" in kv_engine/docs/SubDocument.md.
+     *
+     * @param command The command associated with this path
+     * @param path The path
+     * @param len The length of the path
+     * @return JSONSL_T_LIST or JSONSL_T_OBJECT if the root should be an
+     *         array or an object, or JSONSL_T_UNKNOWN if it can't be
+     *         determined
+     */
     static jsonsl_type_t get_root_type(Command command, const char *path, size_t len);
 
     static jsonsl_type_t get_root_type(Command command, const std::string& s) {

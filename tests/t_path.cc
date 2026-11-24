@@ -308,12 +308,30 @@ TEST_F(PathTests, testGetRootType) {
               Util::get_root_type(Command::ARRAY_ADD_UNIQUE, ""));
     ASSERT_EQ(JSONSL_T_LIST,
               Util::get_root_type(Command::ARRAY_ADD_UNIQUE_P, ""));
-    ASSERT_EQ(JSONSL_T_LIST,
+    // Leading whitespace is part of the first key (see the test below)
+    ASSERT_EQ(JSONSL_T_OBJECT,
               Util::get_root_type(Command::DICT_UPSERT, "   [0]"));
     ASSERT_EQ(JSONSL_T_OBJECT,
               Util::get_root_type(Command::DICT_UPSERT, "   foo"));
-    ASSERT_EQ(JSONSL_T_UNKNOWN,
+    ASSERT_EQ(JSONSL_T_OBJECT,
               Util::get_root_type(Command::DICT_UPSERT, "   "));
+    ASSERT_EQ(JSONSL_T_OBJECT,
+              Util::get_root_type(Command::ARRAY_APPEND_P, " "));
+}
+
+// The root type determined from the path must be the type of the root the
+// path is parsed to require, so that an operation on a new document with
+// that root succeeds
+TEST_F(PathTests, testGetRootTypeMatchesPath) {
+    for (const std::string path : {" ", "   [0]", " .x", "  [1].a", "[0]"}) {
+        Path parsed;
+        ASSERT_EQ(0, parsed.parse(path)) << path;
+        const auto expected = parsed[1].ptype == JSONSL_PATH_NUMERIC
+                                      ? JSONSL_T_LIST
+                                      : JSONSL_T_OBJECT;
+        EXPECT_EQ(expected, Util::get_root_type(Command::DICT_UPSERT_P, path))
+                << path;
+    }
 }
 
 TEST_F(PathTests, testEdgeCasesAndErrors) {

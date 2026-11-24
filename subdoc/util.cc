@@ -69,16 +69,9 @@ operator<<(ostream& os, const Subdoc::Error::Code& err) {
 jsonsl_type_t
 Util::get_root_type(Command command, const char *path, size_t len)
 {
-    char c = 0;
-    // Find first non-whitespace character
-    for (size_t ii = 0; ii < len; ++ii) {
-        if (!is_json_ws(path[ii])) {
-            c = path[ii];
-            break;
-        }
-    }
-
-    if (!c) {
+    // Whitespace is part of the first key (as in Path::parse()), so the
+    // root is only an array if the path starts with an index
+    if (len == 0) {
         switch (command.base()) {
         case Command::ARRAY_APPEND:
         case Command::ARRAY_PREPEND:
@@ -89,7 +82,7 @@ Util::get_root_type(Command command, const char *path, size_t len)
         }
     }
 
-    if (c == '[') {
+    if (path[0] == '[') {
         return JSONSL_T_LIST;
     }
     return JSONSL_T_OBJECT;
