@@ -1482,6 +1482,8 @@ size_t jsonsl_util_unescape_ex(const char *in,
     char *begin_p = out;
     unsigned oflags_s;
     uint16_t last_codepoint = 0;
+    /* Start of the escape holding last_codepoint (for error reporting) */
+    const unsigned char* last_codepoint_at = NULL;
 
     if (!oflags) {
         oflags = &oflags_s;
@@ -1499,6 +1501,9 @@ size_t jsonsl_util_unescape_ex(const char *in,
         int uescval;
         if (*c != '\\') {
             /* Not an escape, so we don't care about this */
+            if (last_codepoint) {
+                UNESCAPE_BAIL(INVALID_CODEPOINT, 0);
+            }
             goto GT_ASSIGN;
         }
 
@@ -1507,6 +1512,12 @@ size_t jsonsl_util_unescape_ex(const char *in,
         }
         if (!is_allowed_escape(c[1])) {
             UNESCAPE_BAIL(ESCAPE_INVALID, 1)
+        }
+        /* A high surrogate must be directly followed by a \u escape (its
+         * low surrogate), whether or not this escape is to be unescaped:
+         * \ud83d\ude00 is valid, \ud83dx\ude00 and \ud83d\n\ude00 aren't */
+        if (last_codepoint && c[1] != 'u') {
+            UNESCAPE_BAIL(INVALID_CODEPOINT, 0);
         }
         if ((toEscape && toEscape[(unsigned char)c[1] & 0x7f] == 0 &&
                 c[1] != '\\' && c[1] != '"')) {
@@ -1538,13 +1549,14 @@ size_t jsonsl_util_unescape_ex(const char *in,
 
         /* next == 'u' */
         if (len < 6) {
-            /* Need at least six characters.. */
-            UNESCAPE_BAIL(UESCAPE_TOOSHORT, 2);
+            /* Need at least six characters. Report the first hex digit,
+             * or the 'u' if the input ends right after it */
+            UNESCAPE_BAIL(UESCAPE_TOOSHORT, len > 2 ? 2 : 1);
         }
 
         uescval = jsonsl__get_uescape_16((const char *)c + 2);
         if (uescval == -1) {
-            UNESCAPE_BAIL(PERCENT_BADHEX, -1);
+            UNESCAPE_BAIL(PERCENT_BADHEX, 2);
         } else if (uescval == 0) {
             UNESCAPE_BAIL(INVALID_CODEPOINT, 2);
         }
@@ -1554,7 +1566,7 @@ size_t jsonsl_util_unescape_ex(const char *in,
             uint32_t cp;
 
             if (uescval < 0xDC00 || uescval > 0xDFFF) {
-                UNESCAPE_BAIL(INVALID_CODEPOINT, -1);
+                UNESCAPE_BAIL(INVALID_CODEPOINT, 2);
             }
 
             cp = (w1 & 0x3FF) << 10;
@@ -1571,6 +1583,7 @@ size_t jsonsl_util_unescape_ex(const char *in,
         } else if (uescval > 0xD7FF && uescval < 0xDC00) {
             *oflags |= JSONSL_SPECIALf_NONASCII;
             last_codepoint = (uint16_t)uescval;
+            last_codepoint_at = c;
             out--;
         } else {
             UNESCAPE_BAIL(INVALID_CODEPOINT, 2);
@@ -1587,7 +1600,11 @@ size_t jsonsl_util_unescape_ex(const char *in,
     }
 
     if (last_codepoint) {
+        /* The input ended with an unpaired high surrogate */
         *err = JSONSL_ERROR_INVALID_CODEPOINT;
+        if (errat) {
+            *errat = (const char*)last_codepoint_at;
+        }
         return 0;
     }
 

@@ -17,6 +17,7 @@
 #include "subdoc/jsonsl_header.h"
 #include <gtest/gtest.h>
 #include <array>
+#include <cstddef>
 #include <string>
 
 namespace {
@@ -106,6 +107,107 @@ TEST_F(JsonslUtilTest, JprMatchStateLevelZero) {
     EXPECT_EQ(JSONSL_MATCH_NOMATCH, matchResult);
     jsonsl_jpr_match_state_cleanup(jsn);
     jsonsl_jpr_destroy(jpr);
+}
+
+TEST(JsonslUnescapeTest, InvalidCodepoints) {
+    std::array<char, 64> outBuf{};
+    jsonsl_error_t err = JSONSL_ERROR_SUCCESS;
+    const char* errAt = nullptr;
+
+    // Embedded NUL (\u0000), lone high surrogate, lone low surrogate, bad
+    // second surrogate, and high surrogate interrupted by literal text or a
+    // non-\u escape -> INVALID_CODEPOINT
+    for (const std::string badCp : {"\\u0000",
+                                    "\\uD800",
+                                    "\\uDC00",
+                                    "\\uD800\\u0041",
+                                    "\\uD800junk\\uDC00",
+                                    R"(\uD800\n\uDC00)"}) {
+        err = JSONSL_ERROR_SUCCESS;
+        jsonsl_util_unescape_ex(badCp.data(),
+                                outBuf.data(),
+                                badCp.size(),
+                                nullptr,
+                                nullptr,
+                                &err,
+                                &errAt);
+        EXPECT_EQ(JSONSL_ERROR_INVALID_CODEPOINT, err) << badCp;
+    }
+
+    // The same with a table which only unescapes \u escapes (as recommended
+    // in jsonsl.h), so the other escapes are left as they are
+    std::array<int, 128> uOnly{};
+    uOnly['u'] = 1;
+    for (const std::string badCp : {R"(\uD800\n\uDC00)",
+                                    R"(\uD800\t\uDC00)",
+                                    R"(\uD800\/\uDC00)",
+                                    R"(\uD800\"\uDC00)",
+                                    R"(\uD800\\\uDC00)",
+                                    R"(\uD800junk\uDC00)",
+                                    R"(\uD800)"}) {
+        err = JSONSL_ERROR_SUCCESS;
+        jsonsl_util_unescape_ex(badCp.data(),
+                                outBuf.data(),
+                                badCp.size(),
+                                uOnly.data(),
+                                nullptr,
+                                &err,
+                                &errAt);
+        EXPECT_EQ(JSONSL_ERROR_INVALID_CODEPOINT, err) << badCp;
+    }
+
+    // A valid surrogate pair, and the other escapes left as they are
+    const std::string valid = R"(\uD834\uDD1E\n)";
+    err = JSONSL_ERROR_SUCCESS;
+    const auto len = jsonsl_util_unescape_ex(valid.data(),
+                                             outBuf.data(),
+                                             valid.size(),
+                                             uOnly.data(),
+                                             nullptr,
+                                             &err,
+                                             &errAt);
+    EXPECT_EQ(JSONSL_ERROR_SUCCESS, err);
+    EXPECT_EQ("\xf0\x9d\x84\x9e\\n", std::string(outBuf.data(), len));
+}
+
+TEST(JsonslUnescapeTest, ErrorPosition) {
+    struct TestCase {
+        std::string input;
+        jsonsl_error_t error;
+        std::ptrdiff_t offset;
+    };
+    // The reported position must be within the input: at the hex digits of
+    // a bad \u escape (or at the 'u' if the input ends right after it), or
+    // at the start of an unpaired high surrogate when the input ends
+    // without its low surrogate
+    const std::array<TestCase, 9> testCases = {{
+            {"\\u12G4", JSONSL_ERROR_PERCENT_BADHEX, 2},
+            {"x\\u12G4", JSONSL_ERROR_PERCENT_BADHEX, 3},
+            {"\\uD800\\u0041", JSONSL_ERROR_INVALID_CODEPOINT, 8},
+            {"\\uD800junk", JSONSL_ERROR_INVALID_CODEPOINT, 6},
+            {"\\uD800", JSONSL_ERROR_INVALID_CODEPOINT, 0},
+            {"ab\\uD800", JSONSL_ERROR_INVALID_CODEPOINT, 2},
+            {"\\u", JSONSL_ERROR_UESCAPE_TOOSHORT, 1},
+            {"x\\u", JSONSL_ERROR_UESCAPE_TOOSHORT, 2},
+            {"\\u12", JSONSL_ERROR_UESCAPE_TOOSHORT, 2},
+    }};
+
+    std::array<char, 64> outBuf{};
+    for (const auto& testCase : testCases) {
+        jsonsl_error_t err = JSONSL_ERROR_SUCCESS;
+        const char* errAt = nullptr;
+        jsonsl_util_unescape_ex(testCase.input.data(),
+                                outBuf.data(),
+                                testCase.input.size(),
+                                nullptr,
+                                nullptr,
+                                &err,
+                                &errAt);
+        EXPECT_EQ(testCase.error, err) << testCase.input;
+        ASSERT_NE(nullptr, errAt) << testCase.input;
+        EXPECT_EQ(testCase.offset, errAt - testCase.input.data())
+                << testCase.input;
+    }
 }
 
 } // namespace
