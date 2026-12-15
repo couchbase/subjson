@@ -876,9 +876,8 @@ Error Operation::validate(int mode, size_t depth) const {
 /**
  * Check that the user's value is valid JSON in the context it's inserted in
  * with a strict JSON validator. jsonsl (used by Validator::validate())
- * accepts some invalid JSON, such as \u escapes with fewer than four digits
- * and invalid UTF-8, which would otherwise be inserted verbatim into the
- * document.
+ * accepts some invalid JSON, such as invalid UTF-8, which would otherwise be
+ * inserted verbatim into the document.
  *
  * @param mode The Validator mode the value was validated with
  * @return true if the value is valid

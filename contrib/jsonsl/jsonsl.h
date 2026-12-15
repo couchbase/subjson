@@ -537,6 +537,8 @@ struct jsonsl_st {
     /*@{*/
     /** Private */
     int in_escape;
+    /** The number of hex digits remaining in the \u escape being parsed */
+    int uescape_digits;
     char expecting;
     char tok_last;
     int can_insert;

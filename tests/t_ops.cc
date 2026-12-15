@@ -882,9 +882,9 @@ TEST_F(OpTests, testMalformedHashKeyEscape) {
         EXPECT_EQ(R"({")" + key + R"(":"x","b":{"c":1},"d":2})", getNewDoc());
     }
 
-    // A malformed \u escape (jsonsl doesn't check the hex digits) isn't
-    // valid JSON, so the document must be rejected when the key is decoded
-    // rather than written to the new document
+    // A malformed \u escape isn't valid JSON, so the document must be
+    // rejected (by jsonsl, which checks the hex digits) rather than written
+    // to the new document
     for (const std::string key : {R"(\uZZZZ)", R"(\u12)", R"(\u00G1)"}) {
         std::string doc = R"({")" + key + R"(":"x","b":{"c":1}})";
         op.set_doc(doc);

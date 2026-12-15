@@ -110,6 +110,7 @@ static unsigned extract_special(unsigned);
 static int is_special_end(unsigned);
 static int is_allowed_whitespace(unsigned);
 static int is_allowed_escape(unsigned);
+static int is_hex_digit(unsigned);
 static int is_simple_char(unsigned);
 static char get_escape_equiv(unsigned);
 
@@ -139,6 +140,7 @@ void jsonsl_reset(jsonsl_t jsn)
     jsn->skip_bytes = 0;
     jsn->skip_members = 0;
     jsn->in_escape = 0;
+    jsn->uescape_digits = 0;
     jsn->expecting = 0;
 
     memset(jsn->stack, 0, (jsn->levels_max * sizeof (struct jsonsl_state_st)));
@@ -455,10 +457,25 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
         if (state_type & JSONSL_Tf_STRINGY) {
             /* Special escape handling for some stuff */
             if (jsn->in_escape) {
+                if (jsn->uescape_digits) {
+                    /* A \u escape must be followed by four hex digits.
+                     * They're checked here rather than when the escape is
+                     * decoded, as most strings are never decoded. */
+                    if (!is_hex_digit(CUR_CHAR)) {
+                        INVOKE_ERROR(UESCAPE_TOOSHORT);
+                    }
+                    if (--jsn->uescape_digits == 0) {
+                        jsn->in_escape = 0;
+                    }
+                    CONTINUE_NEXT_CHAR();
+                }
                 jsn->in_escape = 0;
                 if (!is_allowed_escape(CUR_CHAR)) {
                     INVOKE_ERROR(ESCAPE_INVALID);
                 } else if (CUR_CHAR == 'u') {
+                    /* Stay in the escape for its hex digits */
+                    jsn->in_escape = 1;
+                    jsn->uescape_digits = 4;
                     DO_CALLBACK(UESCAPE, UESCAPE);
                     if (jsn->return_UESCAPE) {
                         SYNC_POS;
@@ -1842,6 +1859,10 @@ static int is_allowed_whitespace(unsigned c) {
 }
 static int is_allowed_escape(unsigned c) {
     return Allowed_Escapes[c & 0xff];
+}
+static int is_hex_digit(unsigned c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
 }
 static int is_simple_char(unsigned c) {
     return !String_No_Passthrough[c & 0xff];

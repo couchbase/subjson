@@ -140,6 +140,33 @@ TEST_F(JsonslUtilTest, LiteralFollowedByNul) {
     }
 }
 
+TEST_F(JsonslUtilTest, UescapeHexDigitsAcrossFeeds) {
+    // The hex digits of a \u escape are checked when the document is fed
+    // to the parser in pieces, split anywhere within the escape
+    for (const std::string doc : {R"(["a\u004G"])", R"(["a\u0041"])"}) {
+        const bool valid = doc.find('G') == std::string::npos;
+        for (size_t split = 1; split < doc.size(); ++split) {
+            std::pair<jsonsl_error_t, size_t> result{JSONSL_ERROR_SUCCESS, 0};
+            jsonsl_reset(jsn);
+            jsn->data = &result;
+            jsn->error_callback = recordError;
+            jsonsl_feed(jsn, doc.data(), split);
+            if (result.first == JSONSL_ERROR_SUCCESS) {
+                jsonsl_feed(jsn, doc.data() + split, doc.size() - split);
+            }
+            if (valid) {
+                EXPECT_EQ(JSONSL_ERROR_SUCCESS, result.first)
+                        << doc << " split " << split;
+            } else {
+                EXPECT_EQ(JSONSL_ERROR_UESCAPE_TOOSHORT, result.first)
+                        << doc << " split " << split;
+                EXPECT_EQ(doc.find('G'), result.second)
+                        << doc << " split " << split;
+            }
+        }
+    }
+}
+
 TEST(JsonslUnescapeTest, InvalidCodepoints) {
     std::array<char, 64> outBuf{};
     jsonsl_error_t err = JSONSL_ERROR_SUCCESS;

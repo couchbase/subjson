@@ -475,8 +475,9 @@ static void push_callback(jsonsl_t jsn,
         const char *key;
         key = ctx->get_hk(nkey);
         if (prtype == JSONSL_T_OBJECT && ctx->hk_status().is_malformed()) {
-            // A malformed escape (jsonsl doesn't check the hex digits of a
-            // \u escape): the document isn't JSON
+            // A malformed escape: the document isn't JSON. jsonsl rejects
+            // a \u escape without four hex digits when it parses the key,
+            // so this is only a safeguard.
             m->status = JSONSL_ERROR_ESCAPE_INVALID;
             jsonsl_stop(jsn);
             return;

@@ -149,6 +149,31 @@ TEST_F(ValidateTest, testControlCharactersInStrings) {
     EXPECT_EQ(0, Validator::validate("[\"a\x7f\"]", nullptr));
 }
 
+TEST_F(ValidateTest, testUescapeHexDigits) {
+    // A \u escape must be followed by four hex digits, in values and keys.
+    // Use both a short string and one long enough for the SIMD string scan
+    // following the escape.
+    for (const std::string escape :
+         {"\\uZZZZ", "\\u12", "\\u", "\\u00G1", "\\u123", "\\u 123"}) {
+        for (const size_t padding : {size_t{0}, size_t{40}}) {
+            const std::string str = "a" + escape + std::string(padding, 'x');
+            for (const auto& txt : {R"([")" + str + R"("])",
+                                    R"({")" + str + R"(":1})",
+                                    R"({"k":")" + str + R"("})"}) {
+                EXPECT_EQ(JSONSL_ERROR_UESCAPE_TOOSHORT,
+                          Validator::validate(txt, nullptr))
+                        << txt;
+            }
+        }
+    }
+    for (const std::string txt : {R"(["\u0041\u00e9\uABCD\uabcd"])",
+                                  R"(["\ud83d\ude00", "\u12345"])",
+                                  R"({"\u0041":"\u0042"})",
+                                  R"(["\\u", "\\uZZZZ"])"}) {
+        EXPECT_EQ(0, Validator::validate(txt, nullptr)) << txt;
+    }
+}
+
 TEST_F(ValidateTest, testNumberGrammar) {
     for (const std::string_view number : {"0",
                                           "-0",
