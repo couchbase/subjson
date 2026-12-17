@@ -522,7 +522,9 @@ struct jsonsl_st {
     int call_UESCAPE;
 
     /** Boolean flag, whether we should return after encountering a u-escape:
-     * the callback is invoked and then we return if this is true
+     * the callback is invoked and then we return if this is true. pos is
+     * then the position following the 'u', where the caller must continue
+     * feeding the input.
      */
     int return_UESCAPE;
     /*@}*/

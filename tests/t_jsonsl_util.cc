@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -161,6 +162,74 @@ TEST_F(JsonslUtilTest, UescapeHexDigitsAcrossFeeds) {
                 EXPECT_EQ(JSONSL_ERROR_UESCAPE_TOOSHORT, result.first)
                         << doc << " split " << split;
                 EXPECT_EQ(doc.find('G'), result.second)
+                        << doc << " split " << split;
+            }
+        }
+    }
+}
+
+TEST_F(JsonslUtilTest, ReturnUescapeResumes) {
+    // With return_UESCAPE, jsonsl_feed() returns after the callback for the
+    // 'u' of each \u escape, with pos following the 'u', and parsing
+    // continues when the rest of the input is fed from pos. Feed the
+    // documents whole and split anywhere (also within the escapes).
+    struct Uescapes {
+        std::vector<size_t> positions;
+        std::pair<jsonsl_error_t, size_t> error{JSONSL_ERROR_SUCCESS, 0};
+    };
+    const std::string invalid = R"(["a\u00e9", "\uZZZZ"])";
+    for (const auto& doc :
+         {std::string(R"(["a\u00e9", {"\u0041":"\uABCDx"}])"), invalid}) {
+        // The positions of the 'u' of the escapes
+        std::vector<size_t> expected;
+        for (size_t pos = doc.find("\\u"); pos != std::string::npos;
+             pos = doc.find("\\u", pos + 1)) {
+            expected.push_back(pos + 1);
+        }
+        for (size_t split = 1; split <= doc.size(); ++split) {
+            Uescapes uescapes;
+            jsonsl_reset(jsn);
+            jsn->data = &uescapes;
+            jsn->error_callback = [](jsonsl_t jsn,
+                                     jsonsl_error_t err,
+                                     jsonsl_state_st*,
+                                     jsonsl_char_t*) {
+                static_cast<Uescapes*>(jsn->data)->error = {err, jsn->pos};
+                return 0;
+            };
+            jsn->action_callback_UESCAPE = [](jsonsl_t jsn,
+                                              jsonsl_action_t,
+                                              jsonsl_state_st*,
+                                              const jsonsl_char_t* at) {
+                EXPECT_EQ('u', *at);
+                static_cast<Uescapes*>(jsn->data)->positions.push_back(
+                        jsn->pos);
+            };
+            jsn->call_UESCAPE = 1;
+            jsn->return_UESCAPE = 1;
+            jsn->max_callback_level = 64;
+            // Feed the first piece and then the rest, each until all of it
+            // has been parsed (resuming from pos)
+            for (const auto end : {split, doc.size()}) {
+                while (jsn->pos < end &&
+                       uescapes.error.first == JSONSL_ERROR_SUCCESS) {
+                    const size_t pos = jsn->pos;
+                    jsonsl_feed(jsn, doc.data() + pos, end - pos);
+                    if (uescapes.error.first == JSONSL_ERROR_SUCCESS) {
+                        ASSERT_GT(jsn->pos, pos) << doc << " split " << split;
+                    }
+                }
+            }
+            if (doc == invalid) {
+                EXPECT_EQ(JSONSL_ERROR_UESCAPE_TOOSHORT, uescapes.error.first)
+                        << "split " << split;
+                EXPECT_EQ(doc.find('Z'), uescapes.error.second)
+                        << "split " << split;
+            } else {
+                EXPECT_EQ(JSONSL_ERROR_SUCCESS, uescapes.error.first)
+                        << doc << " split " << split;
+                EXPECT_EQ(doc.size(), jsn->pos) << doc << " split " << split;
+                EXPECT_EQ(expected, uescapes.positions)
                         << doc << " split " << split;
             }
         }

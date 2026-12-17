@@ -478,7 +478,11 @@ jsonsl_feed(jsonsl_t jsn, const jsonsl_char_t *bytes, size_t nbytes)
                     jsn->uescape_digits = 4;
                     DO_CALLBACK(UESCAPE, UESCAPE);
                     if (jsn->return_UESCAPE) {
-                        SYNC_POS;
+                        /* The 'u' has been consumed (the parser now expects
+                         * the hex digits), so parsing continues after it:
+                         * feeding the 'u' again would be taken as an
+                         * invalid hex digit */
+                        jsn->pos = CUR_POS + 1;
                         return;
                     }
                 }
